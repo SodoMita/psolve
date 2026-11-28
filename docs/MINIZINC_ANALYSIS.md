@@ -620,7 +620,7 @@ and `gen_diffn_k` (both forms, 2–3 boxes, 2–3 dimensions, constant and
 verifier compares the **solution sets** with brute force, not just the verdict,
 so a swapped argument, an inverted element, a dropped transition, a wrong state
 renumbering, an ignored excluded set or a transposed `array2d` layout fails the
-gate: `OK=442 WRONG=0 UNKNOWN=0 (seed 20261125, N=30)`; hard-gated in
+gate: `OK=456 WRONG=0 UNKNOWN=0 (seed 20261125, N=30)`; hard-gated in
 `test.sh`.  Three pin families keep both `diffn_k` engines honest: the
 zero-size strict/nonstrict pair runs on the CP engine; the same geometry plus
 an unreferenced `var 0.0..0.0` float (which the integer-only CP engine
@@ -628,7 +628,10 @@ declines) runs through the big-M MIP encoding; and a pair with *variable* sizes
 (0..2) drives the same MIP rows from size domains instead of constants.  Without
 the float the pins would only ever exercise one of the two paths, and the
 `-a`-dense instances that made this family expensive are exactly the ones CP
-now enumerates.
+now enumerates.  The same generator also feeds an optimize spot-check that
+minimizes the sum of every box coordinate and compares the objective against
+the brute-force optimum on **both** lanes (the float marker forces the MIP
+lane), so the big-M rows are gated under an objective as well as under `-a`.
 
 **Why `diffn_k` is a CP kind as well.**  The big-M encoding is exact, but the
 `-a` lane of the MIP bridge branches over *every* integer column, and the

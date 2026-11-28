@@ -836,6 +836,45 @@ def main():
                 wrong += 1
             else:
                 ok += 1
+        # diffn_k optimize spot-check: minimize the sum of every box
+        # coordinate.  The brute-force optimum must be reached by the CP lane
+        # and -- through an unreferenced `var 0.0..0.0` float, which the
+        # integer-only CP engine declines -- by the big-M MIP lane.
+        for k in range(max(4, n // 4)):
+            inst = gen_diffn_k(rng)
+            total = 1
+            for nm in inst.names:
+                total *= len(inst.domains[nm])
+            if total > 60000:
+                continue
+            exp = inst.brute()
+            if not exp:
+                continue
+            want_opt = min(sum(a[nm] for nm in inst.names) for a in exp)
+            base = inst.text.replace(
+                "solve satisfy;",
+                "solve minimize " + " + ".join(inst.names) + ";")
+            lanes = [("cp", base),
+                     ("mip", base.replace(
+                         "\nconstraint ",
+                         "\nvar 0.0..0.0: fz_mip_aux;\nconstraint ", 1))]
+            for lane, text in lanes:
+                try:
+                    out = run_fzn_text(text, timeout=60)
+                except subprocess.TimeoutExpired:
+                    print(f"[gen13.opt.{k}.{lane}] timeout -> WRONG")
+                    wrong += 1
+                    continue
+                st = status_of(out)
+                blocks = parse_blocks(out)
+                got_opt = (sum(blocks[-1][nm] for nm in inst.names)
+                           if (st == "SAT" and blocks) else None)
+                if got_opt != want_opt:
+                    print(f"[gen13.opt.{k}.{lane}] st={st} obj={got_opt} "
+                          f"want={want_opt} -> WRONG")
+                    wrong += 1
+                else:
+                    ok += 1
         # span stays exact when y is the minimized objective *and* pinned by
         # another row.  An epigraph-only encoding (mx bounded below, mn above)
         # accepts the pinned case and prints a schedule whose real span is 0 --
