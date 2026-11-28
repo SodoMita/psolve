@@ -454,6 +454,83 @@ def gen_span(rng):
                 lambda a: a["y"] == max(a["x"]) - min(a["x"]))
 
 
+def _diffn_k_ok(pos, size, nonstrict):
+    nb = len(pos)
+    k = len(pos[0])
+    for i in range(nb):
+        for j in range(i + 1, nb):
+            sep = False
+            for d in range(k):
+                if nonstrict and (size[i][d] == 0 or size[j][d] == 0):
+                    sep = True
+                    break
+                if (pos[i][d] + size[i][d] <= pos[j][d] or
+                        pos[j][d] + size[j][d] <= pos[i][d]):
+                    sep = True
+                    break
+            if not sep:
+                return False
+    return True
+
+
+def gen_diffn_k(rng):
+    """diffn_k / diffn_nonstrict_k: k-dimensional non-overlap, with the 2-D
+    arguments written the way FlatZinc writes them (array2d(l1,u1,l2,u2,[...]),
+    row-major over (box, dimension)).  Sizes are mostly constants, but one box
+    sometimes gets *variable* sizes, which is what exercises the big-M rows
+    behind the disjunction.  The two forms differ only on zero-size boxes --
+    the nonstrict one lets them through -- so both are generated."""
+    nonstrict = rng.random() < 0.5
+    # two boxes only, and a tight position box: the -a gate enumerates the whole
+    # solution set, and a k-dimensional model with more room than this spends
+    # its budget re-solving the MIP relaxation rather than checking semantics
+    nb = rng.choice([2, 2, 3])
+    k = rng.choice([2, 3])
+    dom = rng.choice([1, 2, 2, 3])
+    var_size_box = rng.randrange(nb) if rng.random() < 0.4 else -1
+    # keep the brute-force oracle affordable: shrink the position box (the
+    # variable sizes stay 0..2) until the cartesian product is small enough
+    while dom > 1 and (dom + 1) ** (nb * k) * (3 ** k if var_size_box >= 0 else 1) > 60000:
+        dom -= 1
+    decls, names, doms = [], [], {}
+    pos_names, size_names = [], []
+    for i in range(nb):
+        prow, srow = [], []
+        for d in range(k):
+            pn = f"p{i}_{d}"
+            decls.append(var(pn, 0, dom))
+            doms[pn] = list(range(0, dom + 1))
+            names.append(pn)
+            prow.append(pn)
+            if i == var_size_box:
+                sn = f"s{i}_{d}"
+                decls.append(var(sn, 0, 2))
+                doms[sn] = list(range(0, 3))
+                names.append(sn)
+                srow.append(sn)
+            else:
+                srow.append(rng.randint(0, 2))
+        pos_names.append(prow)
+        size_names.append(srow)
+
+    def arg2d(rows):
+        flat = []
+        for r in rows:
+            flat.extend(str(v) for v in r)
+        return f"array2d(1,{nb},1,{k},[{', '.join(flat)}])"
+
+    name = "fzn_diffn_nonstrict_k" if nonstrict else "fzn_diffn_k"
+    cons = [f"{name}({arg2d(pos_names)}, {arg2d(size_names)})"]
+
+    def check(a):
+        pos = [[a[pos_names[i][d]] for d in range(k)] for i in range(nb)]
+        size = [[(a[x] if isinstance(x, str) else x) for x in size_names[i]]
+                for i in range(nb)]
+        return _diffn_k_ok(pos, size, nonstrict)
+
+    return Inst(model(decls, cons), names, doms, check)
+
+
 def gen_alldiff_except(rng):
     """alldifferent_except_0(x) / alldifferent_except(x, S): only values in the
     excluded set may repeat.  The set is a real argument (range or enum), so a
@@ -491,7 +568,7 @@ def gen_alldiff_except(rng):
 GENS = [gen_count, gen_at_most1, gen_precede, gen_arg_extremum,
         gen_sort, gen_arg_sort, gen_among_seq, gen_element2d,
         gen_lex_greater, gen_array_bool_not, gen_regular, gen_span,
-        gen_alldiff_except]
+        gen_alldiff_except, gen_diffn_k]
 
 
 # ------------------------------------------------------------------ pins
@@ -543,6 +620,66 @@ def pins():
               ["a", "i", "j", "v"],
               {"a": arr_domain(4, 1, 3), "i": [2], "j": [2], "v": [1, 2, 3]},
               lambda a: a["v"] == a["a"][(a["i"] - 1) * 2 + (a["j"] - 1)]))
+    # ---- diffn_k: the two engines must agree on the zero-size edge ----
+    # An unreferenced *float* variable keeps the model off the CP engine (which
+    # is integer-only), so the same geometry runs through the big-M MIP
+    # encoding.  Without it these pins would only ever exercise the CP
+    # propagator and the LP encoding could rot unnoticed.
+    FLOAT_AUX = "var 0.0..0.0: fz_mip_aux;"
+    # strict: box0 (1,0) size (0,2) vs box1 (0,0) size (2,2) -- every dimension
+    # is overlapped (x: 1+0<=0 false and 0+2<=1 false; y: 0+2<=0 false both
+    # ways), so the strict form is UNSAT even though a size is zero
+    P.append(("pin_diffn_k_zero_strict_unsat",
+              model([var("k0x", 1, 1), var("k0y", 0, 0), var("k1x", 0, 0), var("k1y", 0, 0)],
+                    ["fzn_diffn_k(array2d(1,2,1,2,[k0x,k0y,k1x,k1y]),"
+                     " array2d(1,2,1,2,[0,2,2,2]))"]),
+              ["k0x", "k0y", "k1x", "k1y"],
+              {"k0x": [1], "k0y": [0], "k1x": [0], "k1y": [0]},
+              lambda a: _diffn_k_ok([[a["k0x"], a["k0y"]], [a["k1x"], a["k1y"]]],
+                                    [[0, 2], [2, 2]], False)))
+    P.append(("pin_diffn_k_zero_nonstrict_sat",
+              model([var("k0x", 1, 1), var("k0y", 0, 0), var("k1x", 0, 0), var("k1y", 0, 0)],
+                    ["fzn_diffn_nonstrict_k(array2d(1,2,1,2,[k0x,k0y,k1x,k1y]),"
+                     " array2d(1,2,1,2,[0,2,2,2]))"]),
+              ["k0x", "k0y", "k1x", "k1y"],
+              {"k0x": [1], "k0y": [0], "k1x": [0], "k1y": [0]},
+              lambda a: _diffn_k_ok([[a["k0x"], a["k0y"]], [a["k1x"], a["k1y"]]],
+                                    [[0, 2], [2, 2]], True)))
+    # MIP path, satisfiable: 2 boxes, 2 dimensions, positions 0..1, 1x1 boxes
+    # -> exactly the two corner-separated assignments
+    # MIP path with *variable* sizes: the big-M bounds then come from the size
+    # domains instead of the constants, which is the part of the encoding the
+    # constant-size pins cannot see.
+    for label, nonstrict in (("pin_diffn_k_mip_varsize_strict", False),
+                             ("pin_diffn_k_mip_varsize_nonstrict", True)):
+        pred = "fzn_diffn_nonstrict_k" if nonstrict else "fzn_diffn_k"
+        P.append((label,
+                  model([FLOAT_AUX] + [var("v0x", 0, 1), var("v0y", 0, 1),
+                                       var("v1x", 0, 1), var("v1y", 0, 1)]
+                        + [var("t0x", 0, 2), var("t0y", 0, 2),
+                           var("t1x", 0, 2), var("t1y", 0, 2)],
+                        [f"{pred}(array2d(1,2,1,2,[v0x,v0y,v1x,v1y]),"
+                         f" array2d(1,2,1,2,[t0x,t0y,t1x,t1y]))"]),
+                  ["v0x", "v0y", "v1x", "v1y", "t0x", "t0y", "t1x", "t1y"],
+                  {"v0x": [0, 1], "v0y": [0, 1], "v1x": [0, 1], "v1y": [0, 1],
+                   "t0x": [0, 1, 2], "t0y": [0, 1, 2],
+                   "t1x": [0, 1, 2], "t1y": [0, 1, 2]},
+                  lambda a, ns=nonstrict: _diffn_k_ok(
+                      [[a["v0x"], a["v0y"]], [a["v1x"], a["v1y"]]],
+                      [[a["t0x"], a["t0y"]], [a["t1x"], a["t1y"]]], ns)))
+    for label, sizes, nonstrict in (
+            ("pin_diffn_k_mip_sat", [[1, 1], [1, 1]], False),
+            ("pin_diffn_k_mip_unsat", [[2, 2], [2, 2]], False)):
+        P.append((label,
+                  model([FLOAT_AUX, var("m0x", 0, 1), var("m0y", 0, 1),
+                         var("m1x", 0, 1), var("m1y", 0, 1)],
+                        [f"fzn_diffn_k(array2d(1,2,1,2,[m0x,m0y,m1x,m1y]),"
+                         f" array2d(1,2,1,2,[{sizes[0][0]},{sizes[0][1]},"
+                         f"{sizes[1][0]},{sizes[1][1]}]))"]),
+                  ["m0x", "m0y", "m1x", "m1y"],
+                  {"m0x": [0, 1], "m0y": [0, 1], "m1x": [0, 1], "m1y": [0, 1]},
+                  lambda a, s=sizes, ns=nonstrict: _diffn_k_ok(
+                      [[a["m0x"], a["m0y"]], [a["m1x"], a["m1y"]]], s, ns)))
     return P
 
 

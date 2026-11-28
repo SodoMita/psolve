@@ -232,6 +232,57 @@ static int parse_array(FZModel*m,const char*s,Lin**out,int*outn)
 }
 static void free_lins(Lin*arr,int n){for(int i=0;i<n;i++)lin_free(&arr[i]);psolve_free(arr);}
 
+/* Parse an `array2d(lo1,hi1,lo2,hi2,[e0,e1,...])` argument into its element
+   Lin's, row-major, together with the two dimension counts.  Returns 0 on
+   success, non-zero when the argument is not written in that shape: a flat
+   1-D array carries no dimension information, and callers must decline rather
+   than guess it (a wrong guess here is a wrong answer, not a slow one). */
+static int fz_parse_array2d(FZModel*m,const char*s,Lin**out,int*n1,int*n2)
+{
+    const char*p=s;
+    while(*p==' '||*p=='\t')p++;
+    if(strncmp(p,"array2d",7)!=0)return 1;
+    p+=7;
+    while(*p==' '||*p=='\t')p++;
+    if(*p!='(')return 1;
+    p++;
+    long b[4];
+    for(int i=0;i<4;i++){
+        while(*p==' '||*p=='\t')p++;
+        char*end=NULL;
+        b[i]=strtol(p,&end,10);
+        if(end==p)return 1;
+        p=end;
+        while(*p==' '||*p=='\t')p++;
+        if(i<3){ if(*p!=',')return 1; p++; }
+    }
+    while(*p==' '||*p=='\t')p++;
+    if(*p!=','&&*p!=')')return 1;
+    if(*p==')'){ /* empty array2d(1,0,1,0,[]) shape */
+        p++;
+        *out=NULL;*n1=0;*n2=0;
+        return 0;
+    }
+    p++;
+    {
+        char *sub=NULL;
+        size_t len=strlen(p);
+        sub=(char*)psolve_malloc(len+1);
+        memcpy(sub,p,len+1);
+        size_t q=strlen(sub);
+        while(q>0&&(sub[q-1]==' '||sub[q-1]=='\t'))sub[--q]='\0';
+        if(q>0&&sub[q-1]==')')sub[q-1]='\0';
+        Lin*els=NULL;int ne=0;
+        int r=parse_array(m,sub,&els,&ne);
+        psolve_free(sub);
+        if(r!=0)return 1;
+        long n1i=b[1]-b[0]+1, n2i=b[3]-b[2]+1;
+        if(n1i<=0||n2i<=0||ne!=(int)(n1i*n2i)){ free_lins(els,ne); return 1; }
+        *out=els;*n1=(int)n1i;*n2=(int)n2i;
+        return 0;
+    }
+}
+
 /* Parse the integer values of a FlatZinc 2D table argument into a flat
  * row-major array of `long`.  Accepts (a) a bare identifier naming a declared
  * par int array, (b) an `array2d(lo1,hi1,lo2,hi2,[v..])` call, or (c) a flat
@@ -3586,7 +3637,11 @@ reg_done:
        value_precede(s, t, x).  Opt arrays lower to a 0 sentinel outside the
        value domain, so the raw int encoding stays exact. */
     if(strcmp(p,"gecode_precede")==0||strcmp(p,"fzn_value_precede_int")==0||
-       strcmp(p,"fzn_value_precede_int_opt")==0){
+       strcmp(p,"fzn_value_precede_int_opt")==0||
+       /* bare spelling: the standard library defines value_precede(before,
+          after, xs) as a call to fzn_value_precede_int(before, after, xs), so
+          the argument order is the fzn one, not gecode_precede's (xs, s, t) */
+       strcmp(p,"value_precede")==0||strcmp(p,"value_precede_int")==0){
         int gec=strncmp(p,"gecode_",7)==0;
         int a_arr=gec?0:2, a_s=gec?1:0, a_t=gec?2:1;   /* gecode: (x,s,t); fzn: (s,t,x) */
         if(c->nargs<3)return -1;
@@ -5131,6 +5186,101 @@ reg_done:
 
         psolve_free(g); psolve_free(ord); psolve_free(in_c); psolve_free(z); free_lins(xs,nx);
         return 0;
+    }
+    /* fzn_diffn_k / fzn_diffn_nonstrict_k: k-dimensional non-overlap.  The
+       two arguments are 2-D arrays of box positions and box sizes, row-major
+       (box, dimension), so the dimensionality is the second dimension of the
+       array2d shape.  For each pair of boxes the constraint is "some dimension
+       separates them"; sizes are variables here, so every disjunct is a
+       linear row behind a binary and one covering row says at least one holds.
+       The nonstrict form adds the "a zero-size box cannot overlap" escape --
+           exists (j) (w1[j] = 0 \/ w2[j] = 0 \/ x1+w1 <= x2 \/ x2+w2 <= x1)
+       -- exactly as the standard library defines it.  A pair of flat 1-D
+       arrays carries no k, so it declines (UNKNOWN) instead of guessing. */
+    if(strcmp(p,"fzn_diffn_k")==0||strcmp(p,"diffn_k")==0||
+       strcmp(p,"fzn_diffn_nonstrict_k")==0||strcmp(p,"diffn_nonstrict_k")==0){
+        int nonstrict=strstr(p,"nonstrict")!=NULL;
+        if(c->nargs<2)return -1;
+        Lin*posn=NULL;Lin*size=NULL;int np1=0,npos2=0,ns1=0,ns2=0;
+        if(fz_parse_array2d(m,c->args[0],&posn,&np1,&npos2)!=0)return 1;
+        if(fz_parse_array2d(m,c->args[1],&size,&ns1,&ns2)!=0){free_lins(posn,np1*npos2);return 1;}
+        int nb=np1,k=npos2;
+        if(ns1!=nb||ns2!=k){free_lins(posn,np1*npos2);free_lins(size,ns1*ns2);return 1;}
+        if(nb<=1){free_lins(posn,np1*npos2);free_lins(size,ns1*ns2);return 0;}   /* nothing to separate */
+        if(nb>32||k>8){free_lins(posn,np1*npos2);free_lins(size,ns1*ns2);return 1;}
+        int per=nb*(nb-1)/2*k*(nonstrict?4:2);
+        if(per>40000){free_lins(posn,np1*npos2);free_lins(size,ns1*ns2);return 1;}
+        int bad=0;
+        for(int b1=0;b1<nb&&!bad;b1++)
+        for(int b2=b1+1;b2<nb&&!bad;b2++){
+            int flags[4*8];int nf=0;
+            /* A disjunct that is true for every value of every variable makes
+               the whole pair a tautology: post nothing.  Apart from saving the
+               binaries, this is what keeps the encoding from carrying free
+               flags (a box with a constant zero size) that an enumerating
+               solver would otherwise have to branch over. */
+            int trivially_sep=0;
+            for(int j=0;j<k&&!bad&&!trivially_sep;j++){
+                int i1=b1*k+j, i2=b2*k+j;
+                double l1=0,h1=0,l2=0,h2=0,lw1=0,hw1=0,lw2=0,hw2=0;
+                if(lin_bounds(b,&posn[i1],&l1,&h1)!=0||lin_bounds(b,&posn[i2],&l2,&h2)!=0||
+                   lin_bounds(b,&size[i1],&lw1,&hw1)!=0||lin_bounds(b,&size[i2],&lw2,&hw2)!=0){bad=1;break;}
+                if(h1+hw1-l2<=0.0||h2+hw2-l1<=0.0) trivially_sep=1;
+                else if(nonstrict&&lw1==0.0&&hw1==0.0) trivially_sep=1;  /* w1[j] is forced to 0 */
+                else if(nonstrict&&lw2==0.0&&hw2==0.0) trivially_sep=1;
+            }
+            if(bad)break;
+            if(trivially_sep)continue;           /* no row needed for this pair */
+            for(int j=0;j<k&&!bad;j++){
+                int i1=b1*k+j, i2=b2*k+j;
+                double l1=0,h1=0,l2=0,h2=0,lw1=0,hw1=0,lw2=0,hw2=0;
+                if(lin_bounds(b,&posn[i1],&l1,&h1)!=0||lin_bounds(b,&posn[i2],&l2,&h2)!=0||
+                   lin_bounds(b,&size[i1],&lw1,&hw1)!=0||lin_bounds(b,&size[i2],&lw2,&hw2)!=0){bad=1;break;}
+                /* x1 + w1 <= x2 */
+                {
+                    double M=fmax(0.0,h1+hw1-l2);
+                    int z=b_newvar(b,0.0,1.0);
+                    Lin d;memset(&d,0,sizeof(d));lin_into(&d,&posn[i1],1.0);lin_into(&d,&size[i1],1.0);
+                    lin_into(&d,&posn[i2],-1.0);lin_term(&d,z,M);d.constant-=M;
+                    b_put(b,'<',0.0,&d);lin_free(&d);flags[nf++]=z;
+                }
+                /* x2 + w2 <= x1 */
+                {
+                    double M=fmax(0.0,h2+hw2-l1);
+                    int z=b_newvar(b,0.0,1.0);
+                    Lin d;memset(&d,0,sizeof(d));lin_into(&d,&posn[i2],1.0);lin_into(&d,&size[i2],1.0);
+                    lin_into(&d,&posn[i1],-1.0);lin_term(&d,z,M);d.constant-=M;
+                    b_put(b,'<',0.0,&d);lin_free(&d);flags[nf++]=z;
+                }
+                if(nonstrict){
+                    /* w1[j] = 0 */
+                    int z1=b_newvar(b,0.0,1.0);
+                    Lin d1;memset(&d1,0,sizeof(d1));lin_into(&d1,&size[i1],1.0);
+                    lin_term(&d1,z1,fmax(0.0,hw1));d1.constant-=fmax(0.0,hw1);
+                    b_put(b,'<',0.0,&d1);lin_free(&d1);
+                    Lin d1b;memset(&d1b,0,sizeof(d1b));lin_into(&d1b,&size[i1],1.0);
+                    lin_term(&d1b,z1,-fmax(0.0,-lw1));d1b.constant+=fmax(0.0,-lw1);
+                    b_put(b,'>',0.0,&d1b);lin_free(&d1b);
+                    flags[nf++]=z1;
+                    /* w2[j] = 0 */
+                    int z2=b_newvar(b,0.0,1.0);
+                    Lin d2;memset(&d2,0,sizeof(d2));lin_into(&d2,&size[i2],1.0);
+                    lin_term(&d2,z2,fmax(0.0,hw2));d2.constant-=fmax(0.0,hw2);
+                    b_put(b,'<',0.0,&d2);lin_free(&d2);
+                    Lin d2b;memset(&d2b,0,sizeof(d2b));lin_into(&d2b,&size[i2],1.0);
+                    lin_term(&d2b,z2,-fmax(0.0,-lw2));d2b.constant+=fmax(0.0,-lw2);
+                    b_put(b,'>',0.0,&d2b);lin_free(&d2b);
+                    flags[nf++]=z2;
+                }
+            }
+            if(bad)break;
+            Lin cov;memset(&cov,0,sizeof(cov));
+            for(int q=0;q<nf;q++)lin_term(&cov,flags[q],1.0);
+            b_put(b,'>',1.0,&cov);lin_free(&cov);          /* at least one disjunct */
+        }
+        free_lins(posn,np1*npos2);
+        free_lins(size,ns1*ns2);
+        return bad?1:0;
     }
     /* diffn(x[], y[], dx[], dy[]) / fzn_diffn / gecode_diffn / gecode_nooverlap: 2D non-overlapping boxes */
     if(strcmp(p,"diffn")==0||strcmp(p,"fzn_diffn")==0||

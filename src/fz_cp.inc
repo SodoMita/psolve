@@ -249,6 +249,9 @@ typedef struct {
 #define CPK_CUM 33     /* cumulative(s,d,r,b): arr_terms=s, terms=d, terms2=r (n=nset=n), terms3=[b] */
 #define CPK_DIFFN 34   /* 2D no-overlap boxes: arr_terms=x, terms=y, terms2=w, terms3=h; n=nset=n */
 #define CPK_LEX 35     /* lex_less/lesseq(x,y): arr_terms=x, terms=y, n=nset=len; rhs=1 if strict */
+#define CPK_DIFFNK 36  /* k-D no-overlap boxes: arr_terms=positions, terms=sizes
+                          (n=nb*k box-major), nset=nb (k = n/nb), rhs=1 for the
+                          nonstrict form (a box with a zero size may touch) */
 /* the functional-graph constraint family sharing one FZOrbit digest */
 static int fg_kind(int k){ return k==CPK_ORBIT||k==CPK_ORBITTR||k==CPK_ORBITCL||k==CPK_ONCYCLE||k==CPK_ORBITCAP; }
 
@@ -1584,6 +1587,38 @@ static int cp_prop_diffn(CP*cp,CPCR*r){
     return 0;
 }
 
+/* k-dimensional no-overlap (diffn_k / diffn_nonstrict_k):
+       forall i<j: exists d: pos_i[d]+w_i[d] <= pos_j[d]
+                             \/ pos_j[d]+w_j[d] <= pos_i[d]
+                             [nonstrict: \/ w_i[d]=0 \/ w_j[d]=0].
+   Propagation here only detects the pairwise disjunction that no dimension can
+   ever satisfy -- everything finer is left to the leaf verifier, which is what
+   makes the search exact.  Enumerating through CP (instead of the MIP bridge's
+   big-M flags) is what keeps `-a` affordable on these models: the auxiliary
+   disjunct binaries of the LP encoding are not decision variables here. */
+static int cp_prop_diffnk(CP*cp,CPCR*r){
+    int nb=r->nset, k=nb>0? r->n/nb : 0;
+    if(nb<2||k<1||r->n!=nb*k) return 0;
+    int nonstrict=(r->rhs!=0);
+    CPT*P=r->arr_terms, *W=r->terms;
+    #define DOMNK(A,Alo,Ahi) { if((A)->isc){Alo=Ahi=(A)->c;}else{Alo=cp_dmin(cp,(A)->v);Ahi=cp_dmax(cp,(A)->v);} }
+    for(int i=0;i<nb-1;i++) for(int j=i+1;j<nb;j++){
+        int sep=0;
+        for(int d=0;d<k&&!sep;d++){
+            int64_t plo_i,phi_i,wlo_i,whi_i, plo_j,phi_j,wlo_j,whi_j;
+            DOMNK(&P[i*k+d],plo_i,phi_i) DOMNK(&W[i*k+d],wlo_i,whi_i)
+            DOMNK(&P[j*k+d],plo_j,phi_j) DOMNK(&W[j*k+d],wlo_j,whi_j)
+            /* a size that can still be zero makes the nonstrict disjunct true */
+            if(nonstrict && (wlo_i==0 || wlo_j==0)){ sep=1; break; }
+            if(plo_i+wlo_i<=phi_j) sep=1;   /* i left of j is still reachable */
+            if(plo_j+wlo_j<=phi_i) sep=1;   /* j left of i is still reachable */
+        }
+        if(!sep) return 1;
+    }
+    #undef DOMNK
+    return 0;
+}
+
 /* lex_less / lex_lesseq on arrays x,y */
 static int cp_prop_lex(CP*cp,CPCR*r){
     int n=r->n; int strict=(r->rhs!=0);
@@ -2140,6 +2175,9 @@ static int cr_uses_var(const CPCR*r,int v){
     case CPK_DIFFN:
         for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc&&r->arr_terms[i].v==v) return 1; if(!r->terms[i].isc&&r->terms[i].v==v) return 1; if(!r->terms2[i].isc&&r->terms2[i].v==v) return 1; if(!r->terms3[i].isc&&r->terms3[i].v==v) return 1; }
         return 0;
+    case CPK_DIFFNK:
+        for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc&&r->arr_terms[i].v==v) return 1; if(!r->terms[i].isc&&r->terms[i].v==v) return 1; }
+        return 0;
     case CPK_LEX:
         for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc&&r->arr_terms[i].v==v) return 1; if(!r->terms[i].isc&&r->terms[i].v==v) return 1; }
         return 0;
@@ -2210,6 +2248,9 @@ static void cr_mark_vars(const CPCR*r,unsigned char*referenced){
         return;
     case CPK_DIFFN:
         for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc) referenced[r->arr_terms[i].v]=1; if(!r->terms[i].isc) referenced[r->terms[i].v]=1; if(!r->terms2[i].isc) referenced[r->terms2[i].v]=1; if(!r->terms3[i].isc) referenced[r->terms3[i].v]=1; }
+        return;
+    case CPK_DIFFNK:
+        for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc) referenced[r->arr_terms[i].v]=1; if(!r->terms[i].isc) referenced[r->terms[i].v]=1; }
         return;
     case CPK_LEX:
         for(int i=0;i<r->n;i++){ if(!r->arr_terms[i].isc) referenced[r->arr_terms[i].v]=1; if(!r->terms[i].isc) referenced[r->terms[i].v]=1; }
@@ -3265,6 +3306,33 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             if(bad){ psolve_free(rec.arr_terms); psolve_free(rec.terms); psolve_free(rec.terms2); psolve_free(rec.terms3); ok=0; break; }
             motivating=1;
         }
+        else if(cp_pred_is(p,"diffn_k")||cp_pred_is(p,"diffn_nonstrict_k")){
+            /* diffn_k(pos2d, size2d) / diffn_nonstrict_k: FlatZinc hands the
+               boxes over as array2d(l1,u1,l2,u2,[...]) -- row-major over
+               (box, dimension) -- so the parser resolves that shape and
+               declines anything else rather than guessing a layout. */
+            int nonstrict = cp_pred_is(p,"diffn_nonstrict_k");
+            if(c->nargs<2){ok=0;break;}
+            int nb=0,k=0,nb2=0,k2=0;
+            Lin*pos=NULL; if(fz_parse_array2d(m,c->args[0],&pos,&nb,&k)!=0){ok=0;break;}
+            Lin*sz=NULL; if(fz_parse_array2d(m,c->args[1],&sz,&nb2,&k2)!=0){free_lins(pos,nb*k);ok=0;break;}
+            if(nb!=nb2||k!=k2||nb<1||k<1){
+                free_lins(pos,nb*k);free_lins(sz,nb2*k2);ok=0;break;
+            }
+            rec.kind=CPK_DIFFNK; rec.n=nb*k; rec.nset=nb; rec.rhs=nonstrict?1:0;
+            rec.arr_terms=(CPT*)psolve_calloc((size_t)(nb*k),sizeof(CPT));
+            rec.terms=(CPT*)psolve_calloc((size_t)(nb*k),sizeof(CPT));
+            int bad=0;
+            for(int i=0;i<nb*k&&!bad;i++){
+                if(cp_term_from_lin(&pos[i],&rec.arr_terms[i])!=0){bad=1;break;}
+                if(cp_term_from_lin(&sz[i],&rec.terms[i])!=0){bad=1;break;}
+                if(!rec.arr_terms[i].isc) referenced[rec.arr_terms[i].v]=1;
+                if(!rec.terms[i].isc) referenced[rec.terms[i].v]=1;
+            }
+            free_lins(pos,nb*k);free_lins(sz,nb2*k2);
+            if(bad){ psolve_free(rec.arr_terms); psolve_free(rec.terms); ok=0; break; }
+            motivating=1;
+        }
         else if(cp_pred_is(p,"lex_less_int")||cp_pred_is(p,"lex_lesseq_int")||
                 cp_pred_is(p,"lex_greater_int")||cp_pred_is(p,"lex_greatereq_int")||
                 cp_pred_is(p,"lex_less")||cp_pred_is(p,"lex_lesseq")||
@@ -3753,6 +3821,7 @@ static int cp_propagate(CP*cp,CPCR*cr,int nc){
                 case CPK_BINPACKL: r=cp_prop_binpackl(cp,&cr[i]); break;
                 case CPK_CUM: r=cp_prop_cum(cp,&cr[i]); break;
                 case CPK_DIFFN: r=cp_prop_diffn(cp,&cr[i]); break;
+                case CPK_DIFFNK: r=cp_prop_diffnk(cp,&cr[i]); break;
                 case CPK_LEX: r=cp_prop_lex(cp,&cr[i]); break;
                 case CPK_CLAUSE: r=cp_prop_clause(cp,&cr[i]); break;
                 case CPK_MINMAX: r=cp_prop_minmax(cp,&cr[i]); break;
@@ -3920,6 +3989,20 @@ static int cp_verify(const CP*cp,CPCR*cr,int nc,const double*outx){
                 int ox = (xi < xj+wj && xj < xi+wi);
                 int oy = (yi < yj+hj && yj < yi+hi);
                 if(ox&&oy) return 0;
+            }
+        }
+        else if(r->kind==CPK_DIFFNK){
+            int nb=r->nset, k=nb>0? r->n/nb : 0; int nonstrict=(r->rhs!=0);
+            CPT*P=r->arr_terms, *W=r->terms;
+            for(int i=0;i<nb&&k>0;i++) for(int j=i+1;j<nb;j++){
+                int sep=0;
+                for(int d=0;d<k&&!sep;d++){
+                    int64_t pi=cp_term_out(&P[i*k+d],outx), wi=cp_term_out(&W[i*k+d],outx);
+                    int64_t pj=cp_term_out(&P[j*k+d],outx), wj=cp_term_out(&W[j*k+d],outx);
+                    if(pi+wi<=pj || pj+wj<=pi) sep=1;
+                    else if(nonstrict && (wi==0 || wj==0)) sep=1;
+                }
+                if(!sep) return 0;
             }
         }
         else if(r->kind==CPK_LEX){

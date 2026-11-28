@@ -208,6 +208,7 @@ builtin predicate names reaching `.fzn` with no handler (all returned
    via `add_int_reif`, then $\sum b_i \;\{<=, >=, =\}\; n$; reif forms reify the
    count relation itself (`which` 1/3/0).
 2. **Value precedence (`gecode_precede(x,s,t)`, `fzn_value_precede_int(_opt)(s,t,x)`,
+   bare `value_precede`/`value_precede_int(before,after,xs)`,
    `fzn_value_precede_chain_int(T,x)`, `fzn_seq_precede_chain_int(x)`):**
    semantics "if any $x_j = t$ then some $i<j$ has $x_i = s$" is exactly the
    linear family $\sum_{i<j} [x_i{=}s] \ge [x_j{=}t]$ per position $j$.
@@ -605,31 +606,51 @@ they are encoded exactly, never relaxed:
 | `span(x,y)` | MIP bridge | two fresh variables for the extremes (epigraph/hypograph rows to every element), one selector per direction saying which element attains it, and `y = max - min`. The selectors are what reject a `y` that is too *large*, so they are always emitted — the epigraph-only shortcut (valid while `y` is the minimized objective and appears nowhere else) silently accepts a pinned `y` that no pair of elements attains |
 | `alldifferent_except(x,S)`, `alldifferent_except_0(x)` | MIP bridge | a value may repeat only if it lies in the excluded set, so "at most one element equals v" is posted for every value *outside* it. The second argument is parsed as a real set (range or enum): the previous version assumed `S = {0}` and ignored the argument, which answered SAT for `x=[1,1]` under `alldifferent_except(x,{2})` |
 | bare `arg_max`/`arg_min`/`minimum_arg`/`maximum_arg` | MIP bridge | same encoding and base-1 index as the `fzn_*`/`gecode_*` spellings |
+| `diffn_k(x,w)`, `fzn_diffn_k`, `diffn_nonstrict_k`, `fzn_diffn_nonstrict_k` | MIP bridge **and** CP engine | k-dimensional non-overlap, boxes read from `array2d(l1,u1,l2,u2,[...])` row-major over (box, dimension) — any other shape declines, no layout is guessed. Per box pair one covering row `sum(flags) >= 1` over the 2k disjuncts `x1[j]+w1[j] <= x2[j]` / `x2[j]+w2[j] <= x1[j]`, each half-reified by a tight big-M row `M = max(0, x1hi + w1hi - x2lo)`; the nonstrict form adds the `w1[j] = 0` / `w2[j] = 0` disjuncts (a size variable can still reach 0). A pair whose disjunction is *trivially* true (a dimension always separates, or a constant zero size in the nonstrict form) posts no rows at all |
+| bare `value_precede(before,after,xs)`, `value_precede_int` | MIP bridge | the library forwards `value_precede(before,after,xs)` to `fzn_value_precede_int(before,after,xs)`, so the argument order is `(s,t,x)` — the opposite of `gecode_precede(x,s,t)`; both spellings share one encoder, and the bare name keeps the library order |
 
 Gate: `tools/fzn_globals_verify.py` grew `gen_lex_greater` (both strictness
 forms, lengths 1–4), `gen_array_bool_not` (both argument orders), `gen_regular`
 (random automata 1–4 states over a 2–3 symbol alphabet, *nondeterministic*
 transitions, random accepting sets including the empty one, an occasional
 pinned element), `gen_span` (1–4 elements, `y` covering both too-small and
-too-large values) and `gen_alldiff_except` (`_0`, explicit enum and range
-forms) — the verifier compares the **solution sets** with brute force, not just
-the verdict, so a swapped argument, an inverted element, a dropped transition,
-a wrong state renumbering or an ignored excluded set fails the gate:
-`OK=406 WRONG=0 UNKNOWN=0 (seed 20261125, N=30)`; hard-gated in `test.sh`.
+too-large values), `gen_alldiff_except` (`_0`, explicit enum and range forms)
+and `gen_diffn_k` (both forms, 2–3 boxes, 2–3 dimensions, constant and
+*variable* sizes, so the big-M rows are driven by non-trivial bounds) — the
+verifier compares the **solution sets** with brute force, not just the verdict,
+so a swapped argument, an inverted element, a dropped transition, a wrong state
+renumbering, an ignored excluded set or a transposed `array2d` layout fails the
+gate: `OK=442 WRONG=0 UNKNOWN=0 (seed 20261125, N=30)`; hard-gated in
+`test.sh`.  Three pin families keep both `diffn_k` engines honest: the
+zero-size strict/nonstrict pair runs on the CP engine; the same geometry plus
+an unreferenced `var 0.0..0.0` float (which the integer-only CP engine
+declines) runs through the big-M MIP encoding; and a pair with *variable* sizes
+(0..2) drives the same MIP rows from size domains instead of constants.  Without
+the float the pins would only ever exercise one of the two paths, and the
+`-a`-dense instances that made this family expensive are exactly the ones CP
+now enumerates.
+
+**Why `diffn_k` is a CP kind as well.**  The big-M encoding is exact, but the
+`-a` lane of the MIP bridge branches over *every* integer column, and the
+disjunct flags are columns too: on a 3-box × 3-dimension instance over `0..2`
+(18 flags, 18333 real solutions) it had not produced a single solution block
+after 300 s, even though one solution takes 0.2 ms.  `CPK_DIFFNK` fixes the
+direction of that cost: CP's all-solutions search branches over the decision
+variables only (the disjunction lives in the propagator plus the leaf
+verifier), so the same instance enumerates in 0.3 s and the number of printed
+blocks equals the brute-force count exactly.  The MIP encoding stays — it is
+what non-integer models and `solve minimize` fall back to — and the float-aux
+pins above keep it gated.
 
 Still unhandled, and honestly so (each returns `=====UNKNOWN=====`, never a
 truncated relaxation):
 
-* `value_precede(s,t,x)` under its bare name (the `fzn_*`/`gecode_*` forms the
-  MiniZinc libraries emit are handled);
 * `float_floor`, `float_ceil`, `float_round`, `float2int`, `float_sqrt`: the
   rounding ones are *strict* inequalities (`y <= x < y+1`) and a MIP row cannot
   express the strict side exactly, so they are declined rather than
   epsilon-relaxed;
-* `diffn_k`, `int_set_channel`, `element_set`, `array_set_element` and the set
-  builtins in general: this bridge has no set variables at all, and `diffn_k`'s
-  flattened shape is exactly the kind of thing that differs between MiniZinc
-  versions — a wrong guess would be a wrong answer, not a slow one;
+* `int_set_channel`, `element_set`, `array_set_element` and the set builtins in
+  general: this bridge has no set variables at all;
 * `mzn_div`/`mzn_mod`: `div`/`mod` rounding semantics are not the `int_div`/
   `int_mod` ones for negative operands, and guessing the version's rule is
   worse than UNKNOWN; `mzn_max`/`mzn_min` are left with them because the same
