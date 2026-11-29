@@ -6141,7 +6141,118 @@ static void fz_solution_cb(const double *x, double obj, void *user_data)
     (void)obj;
 }
 
+#include "sat.h"
+
 #include "fz_cp.inc"
+
+
+/* ------------------------------------------------------------------ */
+/* Pure-CNF models go to the CDCL core                                 */
+/* ------------------------------------------------------------------ */
+
+/* A model is "pure CNF" when every decision variable is Boolean and every
+   constraint is a two-argument `bool_clause`.  Those are exactly the models a
+   conflict-driven clause-learning solver is good at, and both other lanes are
+   far behind on them: the CP engine propagates by rescanning every clause and
+   copies the domains per branch (no learning, no restarts), and the LP/MIP
+   lane solves a simplex relaxation per node (docs/SAT_GAP.md measures both:
+   10x-10^4x against CaDiCaL on random 3-SAT).  Returns 1 when it produced a
+   verdict, 0 to let the other lanes run. */
+static int fz_sat_try(const FZModel*m,FZSolution*sol)
+{
+    if(!m||!sol)return 0;
+    if(m->solve_kind!=0||sol->all_solutions)return 0;   /* -a stays with CP */
+    if(m->nvars<=0)return 0;
+    for(int d=0;d<m->ndecl;d++){
+        const FZDecl*decl=&m->decls[d];
+        if(!decl->is_var||decl->is_alias)continue;
+        if(decl->is_set)return 0;
+        if(decl->kind!=FZ_K_BOOL)return 0;
+    }
+    for(FZConstr*c=m->constr;c;c=c->next)
+        if(strcmp(c->pred,"bool_clause")!=0)return 0;
+
+    /* ---- build the clause set ------------------------------------- */
+    int ncl=0,cap=64,unsat=0,fail=0;
+    int **cls=(int**)psolve_malloc((size_t)cap*sizeof(int*));
+    int *cln=(int*)psolve_malloc((size_t)cap*sizeof(int));
+    for(FZConstr*c=m->constr;c&&!fail&&!unsat;c=c->next){
+        if(c->nargs<2){fail=1;break;}
+        Lin*pa;int np; Lin*na;int ng;
+        if(parse_array((FZModel*)m,c->args[0],&pa,&np)!=0){fail=1;break;}
+        if(parse_array((FZModel*)m,c->args[1],&na,&ng)!=0){free_lins(pa,np);fail=1;break;}
+        int *lits=(int*)psolve_malloc((size_t)(np+ng?np+ng:1)*sizeof(int));
+        int k=0,settled=0,bad=0;
+        for(int i=0;i<np&&!bad;i++){
+            if(pa[i].n==1&&fabs(pa[i].coef[0]-1.0)<=1e-12&&fabs(pa[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
+                lits[k++]=pa[i].idx[0]+1;
+            } else if(pa[i].n==0){
+                if(pa[i].constant!=0.0)settled=1;
+            } else bad=1;
+        }
+        for(int i=0;i<ng&&!bad;i++){
+            if(na[i].n==1&&fabs(na[i].coef[0]-1.0)<=1e-12&&fabs(na[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
+                lits[k++]=-(na[i].idx[0]+1);
+            } else if(na[i].n==0){
+                if(na[i].constant==0.0)settled=1;
+            } else bad=1;
+        }
+        free_lins(pa,np);free_lins(na,ng);
+        if(bad){psolve_free(lits);fail=1;break;}
+        if(settled){psolve_free(lits);continue;}     /* trivially true */
+        if(k==0){psolve_free(lits);unsat=1;break;}   /* empty clause */
+        if(ncl==cap){
+            cap*=2;
+            cls=(int**)psolve_realloc((void**)&cls,(size_t)cap*sizeof(int*));
+            cln=(int*)psolve_realloc((void**)&cln,(size_t)cap*sizeof(int));
+        }
+        cls[ncl]=lits;cln[ncl]=k;ncl++;
+    }
+    if(fail){
+        for(int i=0;i<ncl;i++)psolve_free(cls[i]);
+        psolve_free(cls);psolve_free(cln);
+        return 0;
+    }
+
+    /* ---- solve ---------------------------------------------------- */
+    SatSolver *sat=sat_new(m->nvars);
+    for(int i=0;i<ncl;i++)sat_add_clause(sat,cls[i],cln[i]);
+    int verdict=unsat?0:sat_solve(sat);
+    if(verdict==1){
+        /* Never print a model this bridge has not re-checked itself: the
+           witness is validated against the clause set built above, and any
+           mismatch declines to the other lanes instead of printing it. */
+        for(int i=0;i<ncl&&verdict==1;i++){
+            int ok=0;
+            for(int j=0;j<cln[i]&&!ok;j++){
+                int l=cls[i][j];
+                int val=sat_model_value(sat,(l>0?l:-l)-1);
+                if((l>0)==(val!=0))ok=1;
+            }
+            if(!ok)verdict=-1;
+        }
+    }
+    int handled=0;
+    if(verdict==1){
+        for(int v=0;v<m->nvars;v++)sol->x[v]=sat_model_value(sat,v)?1.0:0.0;
+        sol->status=0;
+        sol->nodes=sat_decisions(sat);
+        handled=1;
+    } else if(verdict==0){
+        /* A completed CDCL refutation is not a budget-limited search: report
+           the work done, and mark the exhaustion stamp as unlimited (0) so the
+           certificate lane does not read our decision count as a truncated
+           tree (check_exhaustion rejects nodes >= node_limit). */
+        sol->status=1;
+        sol->nodes=sat_decisions(sat);
+        sol->node_limit=0;
+        handled=1;
+    }
+    sat_free(sat);
+    for(int i=0;i<ncl;i++)psolve_free(cls[i]);
+    psolve_free(cls);psolve_free(cln);
+    return handled;
+}
 
 void fz_solve(const FZModel*m,FZSolution*sol)
 {
@@ -6170,6 +6281,9 @@ void fz_solve(const FZModel*m,FZSolution*sol)
        the optimality proof (node cap or unbounded structure -> honest
        fallback to the MIP bridge, never an unproven "optimum"). */
     if(nv>=0){
+        /* Pure-CNF models first: a CDCL core beats both other lanes by orders
+           of magnitude on clause search (docs/SAT_GAP.md). */
+        if(fz_sat_try(m,sol)) return;
         if(fz_cp_try(m,sol)) return;
     }
     /* A compiler can propagate every decision variable to a literal (for

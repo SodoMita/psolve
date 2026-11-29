@@ -22,3 +22,4 @@ psw_test
 build/
 cert_inject
 presolve_selftest
+sat-selftest

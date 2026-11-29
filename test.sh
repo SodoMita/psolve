@@ -14,7 +14,7 @@ gcc -O2 -march=native -I src tools/pgs_fixed_test.c src/pgs_fixed.c src/pgs.c -o
 echo "[1/7] Dense LU unit test..."
 gcc -O2 -march=native -I src tools/unit_test.c src/lu.c src/kernels.c -o /tmp/unit_test -lm
 /tmp/unit_test
-gcc -O2 -march=native -I src tools/api_test.c src/solver.c src/qp.c src/mip.c src/fx.c src/pgs.c src/pgs_fixed.c src/fzn.c src/splu.c src/lu.c src/kernels.c src/err.c src/parser.c -o /tmp/api_test -lm
+gcc -O2 -march=native -I src tools/api_test.c src/solver.c src/qp.c src/mip.c src/fx.c src/pgs.c src/pgs_fixed.c src/fzn.c src/sat.c src/splu.c src/lu.c src/kernels.c src/err.c src/parser.c -o /tmp/api_test -lm
 /tmp/api_test
 
 echo "[1.5/7] Sparse LU unit test..."
@@ -248,14 +248,14 @@ echo "[5.4/7] Arena over the FlatZinc/CP/MIP bridge (Phase 4 port coverage)..."
 # Same zero-libc-heap guarantee, extended to the CP engine, table/cumulative
 # encodings and the MIP bridge, plus bit-identical arena-vs-libc results.
 gcc -O2 -march=native -DARENA_TEST_WRAP -I src tools/arena_fzn_test.c src/fzn.c \
-    src/mip.c src/fx.c src/err.c src/solver.c src/splu.c src/lu.c src/kernels.c \
+    src/sat.c src/mip.c src/fx.c src/err.c src/solver.c src/splu.c src/lu.c src/kernels.c \
     src/parser.c -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
     -Wl,--wrap=free -o /tmp/arena_fzn_test -lm
 /tmp/arena_fzn_test
 # Missed free-routing is a libc abort in the wrapped build; the sanitizer
 # build turns it into a precise ASan diagnostic.
 gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
-    tools/arena_fzn_test.c src/fzn.c src/mip.c src/fx.c src/err.c src/solver.c \
+    tools/arena_fzn_test.c src/fzn.c src/sat.c src/mip.c src/fx.c src/err.c src/solver.c \
     src/splu.c src/lu.c src/kernels.c src/parser.c -o /tmp/arena_fzn_asan -lm
 /tmp/arena_fzn_asan
 
@@ -372,7 +372,7 @@ if command -v gcc >/dev/null; then
   python3 tools/fuzz_fzn.py --iters 120 --seed 7
   echo -n "fz_leak_test (fz_read partial-model cleanup, needs LSan): "
   gcc -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I src \
-      -o /tmp/fz_leak_test tools/fz_leak_test.c src/fzn.c src/mip.c src/err.c src/solver.c \
+      -o /tmp/fz_leak_test tools/fz_leak_test.c src/fzn.c src/sat.c src/mip.c src/err.c src/solver.c \
       src/splu.c src/lu.c src/kernels.c src/parser.c src/fx.c -lm
   # the accept/reject verdict is printed by the tool; the leak verdict is
   # LeakSanitizer's exit code (the tool erases its stack so dead-frame
@@ -488,6 +488,17 @@ python3 tools/fzn_globals_verify.py 20 20261102 || { echo "fzn_globals_verify: F
 # array set elements, fzn_disjoint, 2-D element.
 # A wrong row here is a wrong answer, not a slow one, so this is a hard gate.
 python3 tools/fzn_set_verify.py 6 7 || { echo "fzn_set_verify: FAIL"; exit 1; }
+
+# Pure-CNF lane (src/sat.c, docs/SAT_GAP.md): `bool_clause` models go to the
+# CDCL core.  Two gates, both hard:
+#   sat-selftest   the core alone vs exhaustive truth tables and pigeonhole
+#                  (an UNSAT family that brute force cannot reach at n>=6);
+#   fzn_sat_verify the routing through the bridge: verdicts, witness validity,
+#                  and `-a` enumeration (which the CDCL lane declines, so this
+#                  also guards the hand-off back to the CP engine).
+make sat-selftest >/dev/null 2>&1
+./sat-selftest >/dev/null || { echo "sat-selftest: FAIL"; exit 1; }
+python3 tools/fzn_sat_verify.py 6 20261125 || { echo "fzn_sat_verify: FAIL"; exit 1; }
 
 python3 tools/fzn_unknown_pins.py || { echo "fzn_unknown_pins: FAIL"; exit 1; }
 

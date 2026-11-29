@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """Pure-SAT gap benchmark: how far is `fznsolve` from a CDCL solver?
 
-fznsolve has no SAT front end and no CDCL core.  A pure Boolean model reaches
-it as `bool_clause` items, which are handled by two lanes:
+A pure Boolean model reaches fznsolve as `bool_clause` items.  Three lanes can
+answer it, in this order:
 
+  * the CDCL core (`src/sat.c`, since 2026-11-25): watched literals, VSIDS
+    with phase saving, 1-UIP learning with minimisation, Glucose-style
+    restarts, LBD-based reduction.  Used when every decision variable is
+    Boolean and every constraint is `bool_clause` (and not for `-a`).
   * the finite-domain CP engine (`src/fz_cp.inc`, CPK_CLAUSE): unit
     propagation by rescanning every clause, MRV + ascending-value branching,
-    per-branch domain copy, no trail/learning/restarts.  Node cap 2e6.
-  * the LP-based MIP branch-and-bound, which takes over when the CP engine
-    cannot certify within its cap (or when the model contains a float variable
-    at all).  Its default node cap is 2e5, after which the verdict is UNKNOWN.
+    per-branch domain copy, no learning.  Node cap 2e6.
+  * the LP-based MIP branch-and-bound for everything else (including any model
+    with a float variable).  Default node cap 2e5, after which the verdict is
+    UNKNOWN.
+
+The `-` numbers in docs/SAT_GAP.md are this file's output before and after the
+CDCL core landed, so the ratios show what the core bought.
 
 This tool builds the three standard SAT families, runs `fznsolve` on them, and
 (when `python-sat` is importable) times MiniSat 2.2 and CaDiCaL 1.5.3 on the
@@ -132,7 +139,22 @@ def run_pysat(cls, cl, tmo):
     return time.time() - t0, ("SAT" if r else "UNSAT"), st.get("decisions", -1)
 
 
-def bench(solver, name, cl, nv, tmo, rows):
+def measure_floor(solver, tmo):
+    """Process start + FZN parse + print: the fixed cost every row pays.  The
+    ratios below report that cost separately, because on 20-variable instances
+    it is larger than the solve itself."""
+    path = "/tmp/sat_gap_floor.fzn"
+    with open(path, "w") as f:
+        f.write("array [1..1] of var bool: x;\nconstraint bool_clause([x[1]], []);\nsolve satisfy;\n")
+    best = None
+    for _ in range(5):
+        dt, _, _ = run_psolve(solver, path, tmo)
+        if dt is not None and (best is None or dt < best):
+            best = dt
+    return best or 0.0
+
+
+def bench(solver, name, cl, nv, tmo, rows, floor=0.0):
     write_fzn(cl, nv, "/tmp/sat_gap_%s.fzn" % name)
     path = "/tmp/sat_gap_%s.fzn" % name
     dt, verdict, nodes = run_psolve(solver, path, tmo)
@@ -157,9 +179,11 @@ def bench(solver, name, cl, nv, tmo, rows):
         name, nv, len(cl), p, row["pv"],
         "-" if row["pn"] is None else row["pn"])
     if row.get("cadu"):
-        line += "  cadical=%7.2fms %-5s dec=%-7d ratio=%8.1fx" % (
+        net = max(row["ps"] - floor, 0.0) if row["ps"] else None
+        line += "  cadical=%7.2fms %-5s dec=%-7d ratio=%7.1fx net=%6.1fx" % (
             row["cadu"] * 1000, row["cav"], row["cadec"],
-            row["ps"] / row["cadu"] if row["ps"] else float("inf"))
+            row["ps"] / row["cadu"] if row["ps"] else float("inf"),
+            (net / row["cadu"]) if net is not None else float("inf"))
     print(line, flush=True)
 
 
@@ -178,25 +202,27 @@ def main():
         print("sat_gap_bench: python-sat not importable -- printing fznsolve columns only\n")
     rng = random.Random(a.seed)
     rows = []
+    floor = measure_floor(solver, a.timeout)
+    print("startup floor (process + FZN parse + print): %.2f ms\n" % (floor * 1000), flush=True)
     for n in (4, 5, 6, 7, 8, 9):
         cl, nv = php_clauses(n)
-        bench(solver, "php%d_%d" % (n + 1, n), cl, nv, a.timeout, rows)
+        bench(solver, "php%d_%d" % (n + 1, n), cl, nv, a.timeout, rows, floor)
     for n, ratio, tag in ((100, 4.0, "sat"), (100, 4.4, "unsat"),
                           (125, 4.0, "sat"), (150, 4.4, "unsat")):
         cl, nv = rand3sat(n, ratio, rng)
-        bench(solver, "r3_%d_%s" % (n, tag), cl, nv, a.timeout, rows)
+        bench(solver, "r3_%d_%s" % (n, tag), cl, nv, a.timeout, rows, floor)
     for V in (30, 45):
         cl, nv = coloring(V, 0.35, rng)
-        bench(solver, "color%d" % V, cl, nv, a.timeout, rows)
+        bench(solver, "color%d" % V, cl, nv, a.timeout, rows, floor)
     for n in (8, 10):
         cl, nv = php_sat(n)
-        bench(solver, "php_sat%d" % n, cl, nv, a.timeout, rows)
+        bench(solver, "php_sat%d" % n, cl, nv, a.timeout, rows, floor)
     if a.big:
         for n in (10,):
             cl, nv = php_clauses(n)
-            bench(solver, "php%d_%d" % (n + 1, n), cl, nv, a.timeout, rows)
+            bench(solver, "php%d_%d" % (n + 1, n), cl, nv, a.timeout, rows, floor)
         cl, nv = rand3sat(200, 4.4, rng)
-        bench(solver, "r3_200_unsat", cl, nv, a.timeout, rows)
+        bench(solver, "r3_200_unsat", cl, nv, a.timeout, rows, floor)
 
     # agreement: a wrong verdict is worse than a slow one
     bad = [r for r in rows if r.get("cav") and r["pv"] in ("SAT", "UNSAT") and r["pv"] != r["cav"]]

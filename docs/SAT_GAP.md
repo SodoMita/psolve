@@ -1,138 +1,131 @@
-## 11. Pure SAT: what `fznsolve` is, and the measured gaps (2026-11-25)
+## 11. Pure SAT: the CDCL core, what it bought, and what is still missing (2026-11-25)
 
 `psolve` is an LP / QP / MIP solver with a finite-domain CP engine and a
-FlatZinc bridge on top.  It is **not** a SAT solver: there is no DIMACS front
-end, no clause database, no CDCL core.  Pure Boolean models still arrive
-through the bridge, because `mzn2fzn` emits disjunctions as `bool_clause`
-items, so "how good is it at SAT?" is a fair question — this section answers it
-with measurements instead of adjectives.  Everything below is reproducible
-with `python3 tools/sat_gap_bench.py` (add `--big` for the instances that hit
-the node caps); the oracle columns come from `python-sat`
-(MiniSat 2.2, CaDiCaL 1.5.3) and are skipped when that package is absent.
+FlatZinc bridge on top.  Pure Boolean models arrive as `bool_clause` items, so
+"how good is it at SAT?" is a fair question.  This section answers it with
+measurements, twice: before the CDCL core existed (§11.2 "before", commit
+`992fb07`) and after it landed (§11.2 "after", `src/sat.c`).  Reproduce with
+`python3 tools/sat_gap_bench.py` (add `--big` for the instances that hit the
+node caps); the oracle columns come from `python-sat` (MiniSat 2.2, CaDiCaL
+1.5.3) and are skipped when that package is absent.
 
-### 11.1 There is no CDCL core
+### 11.1 What the Boolean surface is now
 
-A `bool_clause` model is handled by two lanes, in this order:
+Three lanes can answer a clause model, in this order:
 
-1. **The finite-domain CP engine** (`src/fz_cp.inc`, `CPK_CLAUSE`).  Unit
-   propagation only: every fixpoint pass rescans *all* constraints, and
-   `cp_prop_clause` rescans the clause literal by literal.  Branching is MRV +
-   ascending value order (`cp_solve_rec`), and each branch **copies the whole
-   domain set** (`cp_copy`) — there is no trail and no undo.  Node cap
-   `CP_MAXNODES` = 2·10⁶ (`CP_MAXNODES_SHOP` = 2·10⁵), after which it must
-   decline ("cannot certify").
-2. **The LP-based MIP branch-and-bound** (`src/mip.c`), which takes over when
-   CP declines *or when the model contains any float variable at all*
-   (`fz_cp_try` returns 0 for float models).  Each node solves a simplex
-   relaxation; the default node cap is 2·10⁵
-   (`mip.node_limit = (sol->node_limit>0)?sol->node_limit:200000`).
+1. **The CDCL core** (`src/sat.c`, `src/sat.h`) — used when every decision
+   variable is Boolean, every constraint is a two-argument `bool_clause`, the
+   model is `solve satisfy`, and `-a` was not requested.  It is a textbook
+   MiniSat/Glucose-class solver: two-watched-literal propagation, VSIDS
+   activity with phase saving, 1-UIP learning with local clause minimisation,
+   Glucose-style LBD restarts with a Luby fallback, and LBD-based learnt-clause
+   reduction (watch lists are rebuilt after a reduction, so no stale clause
+   index can outlive a deletion).  A returned model is re-checked against the
+   clause set inside the bridge before it is printed; a mismatch declines to
+   the other lanes rather than printing an unverified witness.
+2. **The finite-domain CP engine** (`src/fz_cp.inc`, `CPK_CLAUSE`) — everything
+   the CDCL core declines (`-a`, clauses mixed with globals or with any
+   non-Boolean variable).  Unit propagation by rescanning every clause, MRV +
+   ascending-value branching, per-branch domain copy, no learning.  Node cap
+   2·10⁶, then "cannot certify".
+3. **LP-based MIP branch-and-bound** — models with float variables or
+   constructs CP cannot parse.  Default node cap 2·10⁵, after which the answer
+   is `=====UNKNOWN=====`.
 
-Neither lane has any of the machinery a modern SAT solver is made of:
+Mechanism checklist after this change:
 
-| mechanism | status in this tree |
+| mechanism | status |
 |---|---|
-| CNF / DIMACS input | **absent** — clauses only via FlatZinc `bool_clause` |
-| watched literals, occurrence lists, propagation queue | **absent** — full rescan to fixpoint |
-| trail + non-chronological backjumping | **absent** — per-branch domain copy, chronological DFS |
-| conflict analysis / 1-UIP clause learning | **absent** |
-| VSIDS/EVSIDS activity, phase saving | **absent** — MRV + ascending values |
-| restarts (Luby/Glucose) in clause search | **absent** (the GRASP-style restarts around `cp_solve_rec` belong to the job-shop *heuristic*, not to clause search) |
-| learnt-clause DB reduction (LBD, tiered) | not applicable — nothing is learnt |
-| preprocessing / inprocessing (BVE, subsumption, self-subsuming resolution, vivification, blocked-clause elimination) | **absent** |
-| native cardinality / XOR reasoning | **absent** — `bool_clause` only |
-| assumptions, incremental SAT under a shared clause DB | **absent** |
-| DRAT/LRAT proof output | **absent** (the LP/MIP lane emits Farkas certificates instead) |
+| watched literals, propagation queue | **present** (CDCL lane only) |
+| trail + non-chronological backjumping | **present** (CDCL lane) |
+| 1-UIP learning + minimisation | **present** (CDCL lane) |
+| VSIDS/EVSIDS + phase saving | **present** (CDCL lane) |
+| restarts, LBD clause-DB reduction | **present** (CDCL lane) |
+| preprocessing / inprocessing (BVE, subsumption, vivification, ELS) | **absent** |
+| assumptions / incremental SAT under a shared DB | **absent** |
+| DRAT/LRAT proof output | **absent** (LP/MIP still has Farkas certificates) |
+| DIMACS CNF input | **absent** — clauses only through FlatZinc |
+| `-a` all-model enumeration through the CDCL core | **absent** (delegated to CP) |
 | parallelism | **absent** |
 
-So the honest answer to "is this a full SAT solver?" is no: it is a CP/MIP
-solver that can *accept* clauses.  That is also why the losses below are
-structural rather than constant-factor.
+### 11.2 Measured
 
-### 11.2 Measured (seed 20261125, `fznsolve -n 100000000`, 60 s cap)
+Same instances, same machine, seed 20261125, `python-sat` CaDiCaL 1.5.3 as the
+reference; `fznsolve` runs include its ~1.1 ms process + FZN-parse floor, which
+is why the "net" column (ratio after subtracting that floor) is given for the
+small instances.
 
-| instance | vars | clauses | fznsolve | CaDiCaL | ratio |
-|---|---|---|---|---|---|
-| php5_4 (UNSAT) | 20 | 45 | 9.6 ms / 103 nd | 0.25 ms / 35 dec | 38x |
-| php6_5 (UNSAT) | 30 | 81 | 8.4 ms / 749 nd | 0.61 ms / 174 dec | 14x |
-| php7_6 (UNSAT) | 42 | 133 | 42 ms / 6 491 nd | 4.5 ms / 1 221 dec | 9.5x |
-| php8_7 (UNSAT) | 56 | 204 | 331 ms / 65 561 nd | 72 ms / 7 803 dec | **4.6x** |
-| php9_8 (UNSAT) | 72 | 297 | 5.4 s / 756 687 nd | 471 ms / 43 472 dec | 11x |
-| php10_9 (UNSAT) | 90 | 415 | > 60 s (killed) | 6.3 s | ≫10x |
-| r3_100_sat | 100 | 400 | 3.6 s / 123 699 nd | 2.0 ms / 270 dec | **1 784x** |
-| r3_100_unsat | 100 | 440 | 1.6 s / 51 115 nd | 3.5 ms / 616 dec | 447x |
-| r3_125_sat | 125 | 500 | 26.4 s / 809 840 nd | 1.5 ms / 218 dec | **17 815x** |
-| r3_150_unsat | 150 | 660 | > 60 s (killed) | 69 ms / 7 622 dec | ≫10⁴x |
-| r3_200_unsat | 200 | 880 | > 600 s (killed) | 205 ms / 12 235 dec | ≫2 900x |
-| color30 (SAT) | 90 | 432 | 4.7 ms / 5 nd | 0.29 ms / 0 dec | 16x |
-| color45 (SAT) | 135 | 894 | 17 ms / 8 nd | 0.54 ms / 6 dec | 31x |
-| php_sat8 (SAT) | 64 | 232 | 12 ms / 29 nd | 0.22 ms / 0 dec | 53x |
-| php_sat10 (SAT) | 100 | 460 | 8.0 ms / 46 nd | 0.36 ms / 0 dec | 22x |
+| instance | fznsolve **before** | fznsolve **after** | CaDiCaL | ratio after (net) |
+|---|---|---|---|---|
+| php5_4 UNSAT | 9.6 ms / 103 nd | 1.5 ms / 45 nd | 0.21 ms | 7.3x (1.8x) |
+| php6_5 UNSAT | 8.4 ms / 749 nd | 1.9 ms / 173 nd | 0.55 ms | 3.5x (1.4x) |
+| php7_6 UNSAT | 42 ms / 6 491 nd | 6.8 ms / 1 068 nd | 4.4 ms | **1.5x** |
+| php8_7 UNSAT | 331 ms / 65 561 nd | 118 ms / 7 491 nd | 44 ms | **2.7x** |
+| php9_8 UNSAT | 5.4 s / 756 687 nd | 1.08 s / 75 346 nd | 0.31 s | **3.5x** |
+| php10_9 UNSAT | >60 s (killed) | >320 s (killed) | 5.0 s | **>60x** |
+| r3_100_sat | 3.6 s / 123 699 nd | 8.9 ms / 928 nd | 1.9 ms | 4.7x |
+| r3_100_unsat | 1.6 s / 51 115 nd | 5.4 ms / 560 nd | 3.0 ms | **1.8x** |
+| r3_125_sat | 26.4 s / 809 840 nd | 10.3 ms / 1 035 nd | 1.3 ms | 8.1x |
+| r3_150_unsat | >60 s (killed) | 54.8 ms / 5 258 nd | 74 ms | **0.7x** |
+| r3_200_unsat | >600 s (killed) | 151 ms / 11 777 nd | 188 ms | **0.8x** |
+| color30 SAT | 4.7 ms / 5 nd | 3.3 ms / 3 nd | 0.27 ms | 12x (8.1x) |
+| color45 SAT | 17 ms / 8 nd | 4.2 ms / 4 nd | 0.46 ms | 9.0x (6.6x) |
+| php_sat8 SAT | 12 ms / 29 nd | 2.5 ms / 154 nd | 0.19 ms | 13x (7.3x) |
+| php_sat10 SAT | 8.0 ms / 46 nd | 3.3 ms / 175 nd | 0.76 ms | 4.4x (2.9x) |
 
-Two separate losses show up in that table, and they multiply:
+What the numbers say:
 
-* **Node cost.** 3.6 s / 123 699 nodes on r3_100_sat ≈ **29 µs per node**
-  (and 331 ms / 65 561 ≈ 5 µs on php8_7).  A CDCL node is 0.1–1 µs: watched
-  literals make propagation incremental, while here every pass rescans every
-  constraint and every branch copies the domains.
-* **Search quality.** On r3_100_sat the trees differ by **458x** in decisions
-  (123 699 vs 270).  Without learning, restarts or phase saving, random 3-SAT
-  is the worst case, and pigeonhole is the classic 2^n blow-up: the *decision*
-  counts grow far faster than CaDiCaL's, which is why the ratio climbs from
-  4.6x at php8_7 to ≫10x at php10_9 even though per-node work is mediocre but
-  not terrible.
-
-Two behavioural gaps that are not in the ratio column:
-
-1. **A provable instance becomes UNKNOWN at default settings.**  php9_8 needs
-   756 687 MIP nodes; the default cap is 200 000:
-
-   ```
-   $ ./fznsolve php9_8.fzn                     -> =====UNKNOWN=====   (psv: fzn UNSAT exhaustion stamp not confirmed)
-   $ ./fznsolve -n 100000000 php9_8.fzn        -> =====UNSATISFIABLE=====
-   ```
-
-   A SAT user reads "UNKNOWN" as "the solver gave up", but here it is a node
-   cap that the model file does not mention.
-
-2. **One float variable pushes the whole CNF into the LP lane.**  `fz_cp_try`
-   refuses any model with a non-alias float variable, so the same clause set
-   then runs through LP-based B&B: r3_100_sat takes **2.4 s via CP** and
-   **> 600 s via MIP** (killed).  Any mixed model — a float objective, a
-   scheduling relaxation, a `float_lin` row — loses the only clause-aware
-   lane it has.
+* The 10³–10⁴x gap on random CNF is **gone**: 0.7x–8x, i.e. within a small
+  constant factor of CaDiCaL, and *faster* than CaDiCaL on the two hardest
+  random instances (r3_150_unsat 0.7x, r3_200_unsat 0.8x — the instance that
+  previously needed more than 600 s).
+* Pigeonhole up to n = 9 is now 1.3x–3.5x.  At n = 10 it still explodes
+  (>320 s vs 5 s): PHP needs inprocessing (vivification, subsumption, BVE) and
+  a stronger reduction policy before the exponential part is comparable — the
+  learned-clause machinery alone does not get there.
+* The remaining "before" pathologies are untouched by design: the default
+  2·10⁵-node MIP cap still turns hard *non-CNF* models into `UNKNOWN`, and a
+  single float variable still pushes a clause model out of both fast lanes.
+* Trivial instances are dominated by the ~1.1 ms process/parse floor, which no
+  in-process comparison (CaDiCaL via `python-sat`) pays.
 
 Verdict agreement is checked by the tool (it fails on any mismatch): 0
-mismatches in 14 instances, so the numbers above are slow-but-correct, not
-wrong.
+mismatches across the table.
 
-### 11.3 What the current design is actually good at
+### 11.3 Gates
 
-Worth not breaking while fixing the above: the CP lane wins where propagation
-is strong and the tree is small — graph colouring (5–8 nodes), satisfiable
-pigeonhole (29–46 nodes), `all_different` puzzles, scheduling.  Its weakness is
-specifically *clause search*, i.e. the part a SAT solver does.  The MIP lane's
-Farkas certificates are also a genuine advantage over SAT solvers (they produce
-proofs of UNSAT for LPs); a CDCL core would have to bring DRAT to match that
-story on the Boolean side.
+Both are hard gates in `test.sh`:
 
-### 11.4 If pure SAT matters, in this order
+* `./sat-selftest` — the core alone against three oracles that share no code
+  with it: exhaustive truth tables (72 random configurations × 12 instances,
+  widths 2–4, `nvars` 8–18), pigeonhole UNSAT by counting (n = 2..7),
+  satisfiable pigeonhole whose every model must be a permutation (n = 2..8),
+  and a witness re-check on every SAT verdict.
+* `python3 tools/fzn_sat_verify.py 6 20261125` — the routing through the
+  bridge: random CNF (verdict *and* witness vs truth tables), pigeonhole
+  UNSAT, satisfiable pigeonhole, and `-a` enumeration equality against
+  brute force (which the CDCL lane declines, so this also guards the hand-off
+  back to the CP engine).
 
-1. **A real CDCL core** — watched literals, VSIDS with phase saving, 1-UIP
-   learning with non-chronological backjumping, Luby/Glucose restarts, LBD-based
-   DB reduction — plus a router that sends pure-Boolean models (`bool_clause`,
-   `bool_*_reif`, bool arrays, no int/float globals) to it.  This is the only
-   change that closes the 10³–10⁴x gap on random CNF; ~1.5–2.5k lines in this
-   codebase's style, and it also gives DRAT if the proof story is wanted.
-2. **Cheap 10x without a new engine**: give `cp_prop_clause` a propagation
-   queue with watched literals and a trail (`cp_copy` per branch is the other
-   half of the node cost), and add phase saving to the MRV branch rule.  That
-   keeps the current architecture and cuts the per-node factor without touching
-   search quality.
-3. **Keep clause models out of the LP lane** (§11.2 item 2): either let
-   `fz_cp_try` handle the Boolean part of a mixed model, or split the model so
-   the clauses stay in the CP lane.  Worth ~250x on affected models.
-4. **Node-cap policy**: with no `-n`, run to completion or to `-t`; a silent
-   200 000-node cap that turns proofs into UNKNOWN is the most misleading
-   behaviour in the current SAT surface.
-5. **SAT interop, only if third parties need it**: DIMACS input, assumptions
-   for incremental solving, DRAT output.
+### 11.4 What is still missing before "a full SAT solver"
+
+In the order that pays:
+
+1. **Inprocessing** — clause vivification, subsumption/strengthening, and
+   bounded variable elimination.  This is what closes the PHP n ≥ 10 gap and
+   it is also the largest remaining payoff on structured instances.
+2. **Extend the CDCL lane's reach** — (a) `-a` enumeration through blocking
+   clauses so enumeration also benefits; (b) accept clauses that are
+   reified/`bool_clause_reif` and Boolean-row (`bool_lin_*`) constraints by
+   encoding them as clauses first; (c) keep clause-heavy *mixed* models in a
+   CDCL lane instead of the LP lane (which is ~250x worse on the same CNF).
+3. **DRAT/LRAT output** so Boolean UNSAT verdicts are checkable by third
+   parties, matching what the Farkas certificates do for the LP/MIP lanes.
+4. **Assumptions + incremental solving** (shared clause DB across calls) if a
+   host wants to drive it the way a SAT-based model checker does.
+5. **DIMACS CNF front end** (`p cnf` / `-a` style CLI) so a CNF can be handed
+   to it without going through FlatZinc.
+6. **Node-cap policy for the other two lanes** (§11.2): run to a `-t` limit and
+   say `UNKNOWN` because of time, not because of an invisible 2·10⁵-node cap.
+7. Parallel portfolio (lowest priority in this codebase: no threading anywhere
+   else yet).

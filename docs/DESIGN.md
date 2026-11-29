@@ -318,7 +318,9 @@ hand-written input with deliberate sub-width perturbations observes it.
 | TOL-FZN-LATTICE | fzn.c:748 | 1e-9 | D | fractional part ≈0/≈1 snapped to the lattice; non-uniform lattice ⇒ honest decline (comment at fzn.c:740-744 records the int_le_reif(0.6) regression) |
 | TOL-FZN-LATTICECAP | fzn.c:746, 752 | 1e15 | D | wild-magnitude coefficients ⇒ decline (no exact unit step exists) |
 | TOL-FZN-BOOLBOX | fzn.c:778, 829 | 1e-9 | R | [0,1]-box recognition widened by tol for float-boxed bools |
+| TOL-SAT-ACTRESCALE | sat.c:176, 177, 182, 183, 188, 196 | 1e100 / 1e20 / 1e-100 | S | VSIDS activity rescale thresholds: floating-point magnitudes only, never compared against model data. Rescaling multiplies every activity and the increment by 1e-100, which leaves the ordering (and therefore every decision) unchanged; it exists purely so a long run cannot overflow to inf. |
 | TOL-FZN-SETININT | fz_set.inc:554 | 1e-9 | D | constant `x` in `set_in_reif` must be near-integer to be a member of an integer set; a fractional `x` is simply not in the set (b folds to 0), never rounded into membership |
+| TOL-FZN-SATCL | fzn.c:6187, 6194 | 1e-12 | D | `bool_clause` literals must be a bare variable (unit coefficient, zero constant) to enter the CDCL lane; anything else declines to the CP/MIP lanes instead of being approximated as a literal |
 | TOL-FZN-SPAN | fz_set.inc:573 | 1e-9 | D | `set_in_reif` widens the value-selector range from the set's span to x's own bounds (membership outside the set's universe is the constant 0, so the reification stays an equivalence); a near-integer bound snaps to that integer, and a span wider than `FZ_SET_MAX_SPAN` declines instead of being truncated |
 | TOL-FZN-TBLCOEF | fzn.c:1225 | 1e-9 | R | integer-coefficient match for table rows; miss ⇒ predicate unsupported |
 | TOL-FZN-FIXED | fzn.c:1941 | 1e-9 | R | lo≈hi fixed-var fold in `int_pow`; the folded value is exactly re-verified (rint checks on base and pow result) |

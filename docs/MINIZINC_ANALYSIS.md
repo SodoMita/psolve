@@ -891,15 +891,23 @@ constant `x` over variable and parameter sets, `_reif`, array elements,
 (`declined=33/179`, `cp-sat 58/58`) are unchanged in kind.
 
 
-## 12. Pure SAT, measured (see docs/SAT_GAP.md)
+## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
-`fznsolve` is not a SAT solver: `bool_clause` models go to the CP engine's
-unit-propagation loop (full rescan, per-branch domain copy, MRV branching, no
-learning/restarts/phase saving) and fall back to LP-based MIP branch-and-bound,
-whose default 2·10⁵-node cap turns provable instances into `=====UNKNOWN=====`.
-Measured against CaDiCaL on the standard families: 4.6x on php8_7 up to 1.8·10⁴x
-on random 3-SAT at 125 variables, with trees 450x larger and nodes ~30 µs
-instead of ~0.3 µs.  `tools/sat_gap_bench.py` reproduces the whole table and
-fails on any verdict mismatch; `docs/SAT_GAP.md` lists the missing mechanisms
-and the fix order (CDCL core, then watched literals/trail in the CP clause
-path, then keeping mixed models out of the LP lane).
+`fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
+(two-watched-literal propagation, VSIDS with phase saving, 1-UIP learning with
+minimisation, LBD restarts, tiered clause-DB reduction) and `fz_sat_try` routes
+every pure-CNF model to it -- all decision variables Boolean, every constraint
+a two-argument `bool_clause`, `solve satisfy`, no `-a`.  Models it declines keep
+the previous behaviour (CP engine, then LP-based MIP).
+
+Measured against CaDiCaL 1.5.3 on the standard families, the gap on clause
+search went from 10³-10⁴x to a small constant factor: random 3-SAT 0.7x-8x
+(r3_200_unsat: >600 s before, 151 ms now, i.e. 0.8x), pigeonhole 1.3x-3.5x up
+to n = 9, still >60x at n = 10 (no inprocessing yet).  `./sat-selftest` (core
+vs exhaustive truth tables, pigeonhole by counting, permutation check on
+satisfiable pigeonhole) and `tools/fzn_sat_verify.py` (routing, witnesses,
+`-a` enumeration equality) are hard gates in `test.sh`;
+`tools/sat_gap_bench.py` reproduces the table and fails on any verdict
+mismatch.  What is still missing -- inprocessing, `-a` through blocking
+clauses, reified/Boolean-row constraints in the CDCL lane, DRAT, assumptions,
+a DIMACS front end -- is listed in §11.4 of docs/SAT_GAP.md.
