@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Honest-verdict pins for FlatZinc features this bridge does NOT implement.
+
+Why this exists: "unhandled" is only honest if it is *stable*.  Two ways it can
+rot silently, and both were real defects found by the 2026-11-29 gap audit:
+
+  * a recogniser that matches a name it does not understand -- the CP heuristic
+    in `csp_try_alldiff` matched `all_different` as a *substring*, so
+    `fzn_all_different_set` (a set constraint) was read as an integer
+    all_different and the model was answered SAT with a fabricated witness;
+  * a prefix catch-all -- `strncmp(p,"ortools_array_",…) && strstr(p,"_element")`
+    swallowed `ortools_array_var_set_element` and encoded it as an integer
+    element over `var set of int` arguments.
+
+A correct implementation answers these `=====UNKNOWN=====`, prints no solution
+block, and never exits without a verdict (the reader used to reject
+`var set of 1..4: S` outright and exit 1 with *no* status line at all, which a
+MiniZinc driver cannot distinguish from a crash).
+
+Every case below is therefore also a parser test: a model that cannot be
+represented must still produce a verdict line.
+
+Usage: fzn_unknown_pins.py [-v]        (FZNSOLVE=/path/to/fznsolve to override)
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+FZ = os.environ.get("FZNSOLVE", "./fznsolve")
+UNKNOWN = "=====UNKNOWN====="
+COMPLETE = "=========="
+UNSAT = "=====UNSATISFIABLE====="
+BLOCK = "----------"
+
+
+def run_fzn(text, *options, timeout=90):
+    fd, path = tempfile.mkstemp(suffix=".fzn")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        try:
+            return subprocess.run([FZ, *options, path], capture_output=True,
+                                  text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Cases: (label, FlatZinc text, expected verdict)
+#   "UNKNOWN" -- unsupported feature, must be declined honestly
+#   "SAT"     -- supported feature, control that the harness can tell them apart
+# ---------------------------------------------------------------------------
+def _set_decl(cons):
+    return ("var set of 1..4: S :: output_var;\n"
+            f"constraint {cons};\n"
+            "solve satisfy;\n")
+
+
+def _int_pair(cons):
+    return ("var 1..3: a :: output_var;\n"
+            "var 1..3: b :: output_var;\n"
+            f"constraint {cons};\n"
+            "solve satisfy;\n")
+
+
+def _float_pair(cons):
+    return ("var 0.5..0.9: x :: output_var;\n"
+            "var 0.0..1.0: y :: output_var;\n"
+            f"constraint {cons};\n"
+            "solve satisfy;\n")
+
+
+CASES = [
+    # ---- set variables: the bridge has no set domain ----------------------
+    ("set_var_card", _set_decl("set_card(S, 2)"), "UNKNOWN"),
+    ("set_var_in", _set_decl("set_in(1, S)"), "UNKNOWN"),
+    ("set_array_decl",
+     "array [1..2] of var set of 1..4: S :: output_array([1..2]);\n"
+     "constraint fzn_all_disjoint(S);\nsolve satisfy;\n", "UNKNOWN"),
+    ("fzn_all_different_set", _int_pair("fzn_all_different_set([a, b])"), "UNKNOWN"),
+    ("fzn_all_equal_set", _int_pair("fzn_all_equal_set([a, b])"), "UNKNOWN"),
+    ("fzn_all_disjoint", _int_pair("fzn_all_disjoint([a, b])"), "UNKNOWN"),
+    ("fzn_disjoint", _int_pair("fzn_disjoint(a, b)"), "UNKNOWN"),
+    ("fzn_partition_set", _int_pair("fzn_partition_set([a, b], 1..3)"), "UNKNOWN"),
+    ("int_set_channel", _int_pair("int_set_channel([a], [b])"), "UNKNOWN"),
+    ("element_set", _int_pair("element_set(a, [1, 2], b)"), "UNKNOWN"),
+    ("array_set_element", _int_pair("array_set_element(a, [1, 2], b)"), "UNKNOWN"),
+    ("array_var_set_element", _int_pair("array_var_set_element(a, [1, 2], b)"), "UNKNOWN"),
+    ("array_var_set_element_nonshifted",
+     _int_pair("array_var_set_element_nonshifted(a, [1, 2], b)"), "UNKNOWN"),
+    ("ortools_array_var_set_element",
+     _int_pair("ortools_array_var_set_element(a, 1..2, [1, 2], b)"), "UNKNOWN"),
+    # ---- float functions a linear row cannot state exactly ----------------
+    ("float_sin", _float_pair("float_sin(x, y)"), "UNKNOWN"),
+    ("float_exp", _float_pair("float_exp(x, y)"), "UNKNOWN"),
+    ("float_ln", _float_pair("float_ln(x, y)"), "UNKNOWN"),
+    ("float_pow",
+     "var 0.5..0.9: x :: output_var;\nvar 2.0..2.0: p :: output_var;\n"
+     "var 0.0..1.0: y :: output_var;\nconstraint float_pow(x, p, y);\n"
+     "solve satisfy;\n", "UNKNOWN"),
+    ("float_floor",
+     "var 0.5..0.9: x :: output_var;\nvar 0..1: y :: output_var;\n"
+     "constraint float_floor(x, y);\nsolve satisfy;\n", "UNKNOWN"),
+    ("float_ceil",
+     "var 0.5..0.9: x :: output_var;\nvar 0..1: y :: output_var;\n"
+     "constraint float_ceil(x, y);\nsolve satisfy;\n", "UNKNOWN"),
+    ("float_round",
+     "var 0.5..0.9: x :: output_var;\nvar 0..1: y :: output_var;\n"
+     "constraint float_round(x, y);\nsolve satisfy;\n", "UNKNOWN"),
+    ("float2int",
+     "var 0.5..0.9: x :: output_var;\nvar 0..1: y :: output_var;\n"
+     "constraint float2int(x, y);\nsolve satisfy;\n", "UNKNOWN"),
+    # the strict half of a reified float comparison cannot be a MIP row
+    ("float_lt_reif",
+     "var 0.0..1.0: x :: output_var;\nvar 0.0..1.0: y :: output_var;\n"
+     "var bool: b :: output_var;\nconstraint float_lt_reif(x, y, b);\n"
+     "solve satisfy;\n", "UNKNOWN"),
+    ("float_ne",
+     "var 0.0..1.0: x :: output_var;\nvar 0.0..1.0: y :: output_var;\n"
+     "constraint float_ne(x, y);\nsolve satisfy;\n", "UNKNOWN"),
+    # ---- version-dependent integer division semantics --------------------
+    ("mzn_div", _int_pair("mzn_div(a, b, 1)"), "UNKNOWN"),
+    ("mzn_mod", _int_pair("mzn_mod(a, b, 1)"), "UNKNOWN"),
+    ("mzn_max", _int_pair("mzn_max(a, b, 1)"), "UNKNOWN"),
+    ("mzn_min", _int_pair("mzn_min(a, b, 1)"), "UNKNOWN"),
+    # ---- controls: the same harness must see a *supported* answer --------
+    ("ctl_all_different_int", _int_pair("fzn_all_different_int([a, b])"), "SAT"),
+    ("ctl_set_in_par", "var 1..3: x :: output_var;\n"
+                       "constraint set_in(x, 1..2);\nsolve satisfy;\n", "SAT"),
+    ("ctl_diffn_k",
+     "var 0..1: a0 :: output_var;\nvar 0..1: a1 :: output_var;\n"
+     "var 0..1: b0 :: output_var;\nvar 0..1: b1 :: output_var;\n"
+     "constraint fzn_diffn_k(array2d(1,2,1,2,[a0,a1,b0,b1]),"
+     " array2d(1,2,1,2,[1,1,1,1]));\nsolve satisfy;\n", "SAT"),
+]
+
+
+def classify(out, expect_sat_block):
+    """Returns (ok, reason) for one run of `out`."""
+    blocks = out.count(BLOCK)
+    has_unknown = UNKNOWN in out
+    has_complete = COMPLETE in out
+    has_unsat = UNSAT in out
+    if has_unknown and (blocks or has_complete or has_unsat):
+        return False, "UNKNOWN printed together with a solution/other verdict"
+    if expect_sat_block:
+        if has_unknown or has_unsat:
+            return False, "declined but the feature is supported"
+        if blocks == 0:
+            return False, "no solution block printed"
+        return True, ""
+    if blocks:
+        return False, f"printed {blocks} solution block(s) for an unsupported feature"
+    if has_complete or has_unsat:
+        return False, "claimed a verdict other than UNKNOWN"
+    if not has_unknown:
+        return False, "printed no verdict at all"
+    return True, ""
+
+
+def main():
+    verbose = "-v" in sys.argv[1:]
+    ok = wrong = 0
+    for label, text, expect in CASES:
+        for opts, mode in (((), "single"), (("-a",), "all")):
+            proc = run_fzn(text, *opts)
+            if proc is None:
+                print(f"[{label}.{mode}] timeout -> WRONG")
+                wrong += 1
+                continue
+            if proc.returncode != 0:
+                tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "(no stderr)"
+                print(f"[{label}.{mode}] exit {proc.returncode} with no verdict "
+                      f"({tail}) -> WRONG")
+                wrong += 1
+                continue
+            good, why = classify(proc.stdout, expect == "SAT")
+            if good:
+                ok += 1
+                if verbose:
+                    print(f"[{label}.{mode}] ok")
+            else:
+                print(f"[{label}.{mode}] {why} -> WRONG")
+                if verbose:
+                    print(proc.stdout)
+                wrong += 1
+    print(f"fzn_unknown_pins: OK={ok} WRONG={wrong} (cases={len(CASES)})")
+    return 0 if wrong == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

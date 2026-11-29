@@ -472,6 +472,24 @@ python3 tools/fzn_bilinear_verify.py 250 20261101 || { echo "fzn_bilinear_verify
 # equality vs the bundled fzn-gecode oracle.  Hard gate: rc matters.
 python3 tools/fzn_globals_verify.py 20 20261102 || { echo "fzn_globals_verify: FAIL"; exit 1; }
 
+# Honest-verdict pins for the features this bridge does NOT implement
+# (docs/MINIZINC_ANALYSIS.md §10).  Each unsupported predicate must answer
+# =====UNKNOWN===== with no solution block, and every model must print *some*
+# verdict line -- `var set of 1..4: S` used to make the reader fail and exit 1
+# with no output at all.  Two real soundness defects are pinned here: fzn_all_different_set
+# was answered SAT by a substring match in the CP all-different heuristic, and
+# ortools_array_var_set_element was encoded as an integer element by a prefix
+# catch-all.  Discriminating: on the pre-change binary 9/62 checks fail.
+python3 tools/fzn_unknown_pins.py || { echo "fzn_unknown_pins: FAIL"; exit 1; }
+
+# Mechanical audit of the whole builtin inventory (179 names extracted from the
+# cp-sat mznlib and MiniZinc's std builtins, tools/fzn_builtin_inventory.tsv):
+# every name is invoked with synthesized well-formed arguments.  Gates that a
+# verdict is always printed and that a name with no implementation literal in
+# src/fzn.c / src/fz_cp.inc answers UNKNOWN -- this is the invariant that the
+# substring/prefix recognisers above broke.
+python3 tools/fzn_builtin_audit.py || { echo "fzn_builtin_audit: FAIL"; exit 1; }
+
 # cp-sat (ortools_*) parity batch: differential verifier against the bundled
 # fzn-cp-sat oracle + brute force (solution-set equality, UNKNOWN = failure).
 # The oracle ships with the MiniZinc bundle, which is not always installed;

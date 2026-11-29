@@ -85,6 +85,12 @@ typedef struct {
     FZConstr *constr;
     int  nconstr;
     int  nvars;        /* total decision variables (scalar + array elements) */
+    /* A set-typed declaration (`var set of ...`, `set of ...`, or an array of
+       either) was seen.  This bridge has no set representation, so the model
+       is reported UNKNOWN instead of being solved as if the set were an
+       integer: the constraint semantics that mention it are simply not
+       expressible here. */
+    int  has_set_decl;
     /* solve item */
     int  solve_kind;   /* 0 satisfy, 1 minimize, 2 maximize */
     FZLin objective;   /* for minimize/maximize */

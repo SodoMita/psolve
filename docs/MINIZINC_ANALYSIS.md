@@ -659,3 +659,183 @@ truncated relaxation):
   worse than UNKNOWN; `mzn_max`/`mzn_min` are left with them because the same
   version-dependent naming applies;
 * the `ortools_*` variants of the same.
+
+## 10. Gap audit against OR-Tools CP-SAT: vocabulary, soundness, speed (2026-11-29)
+
+§9 closed individual builtins as they were reported.  This section answers the
+broader question — *what is still missing compared with `minizinc --solver
+cp-sat`?* — from three directions that can each be re-run:
+a name inventory (`tools/fzn_builtin_inventory.tsv`), a runtime audit of that
+inventory (`tools/fzn_builtin_audit.py`), and pins for the features that are
+deliberately absent (`tools/fzn_unknown_pins.py`).  All three are hard gates in
+`test.sh`.
+
+### 10.1 The vocabulary: 179 names, two sources
+
+What can legally appear in a `.fzn` file is decided by two libraries:
+
+* `ortools/flatzinc/mznlib/` in google/or-tools — the library
+  `minizinc --solver cp-sat` compiles against.  It holds **58 bare builtins**
+  (declarations *without* a body: predicates the solver must implement) and 55
+  definitions *with* a body, which `mzn2fzn` inlines, so they never reach the
+  solver (`fzn_cumulative_opt`, `fzn_disjunctive_*_opt`, `fzn_network_flow*`,
+  `fzn_nvalue_reif` are all in that group — an earlier file-level diff counted
+  them as gaps, which was wrong).
+* `share/minizinc/std/flatzinc_builtins.mzn` in MiniZinc/libminizinc — the
+  generic builtins: **127 declarations**.
+
+Their union is 179 names (two annotation predicates are excluded: they are
+accepted and correctly ignored, see below).  Coverage, measured mechanically by
+matching the audit inventory against every predicate-name literal in
+`src/fzn.c` and `src/fz_cp.inc`:
+
+| vocabulary | implemented | missing |
+|---|---|---|
+| cp-sat bare builtins | **54 / 58** | 4 |
+| MiniZinc std builtins | **70 / 127** | 57 |
+| union (179 names) | **118 / 179** | 61 |
+
+Every one of the 61 missing names answers `=====UNKNOWN=====` (verified by the
+audit, not assumed), and they collapse into three features, not 61 problems:
+
+| feature | names | why it is one project |
+|---|---|---|
+| **set domains** | 28: `fzn_all_disjoint`, `fzn_disjoint`, `fzn_partition_set`, `ortools_array_var_set_element`, `array_set_element`, `array_var_set_element[_nonshifted\|2d_nonshifted]`, `set_card`, `set_diff`, `set_eq[_reif]`, `set_intersect`, `set_le[_reif]`, `set_lt[_reif]`, `set_ne[_reif]`, `set_subset[_reif]`, `set_superset[_reif]`, `set_symdiff`, `set_union`, `float_set_in` | the *reader* has no set type at all (10.2); every one of these is a view of `var set of int` |
+| **float arithmetic** | 32: the 22 `float_*` functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `log2`, `log10`, `sqrt`, `pow`, `ceil`, `floor`, `round`, `dom`) and the 10 strict/reified comparisons (`float_eq_reif`, `float_le_reif`, `float_lt_reif`, `float_ne[_reif]`, `float_lin_eq/le/lt/ne[_reif]`) | transcendentals are not LP rows, and the *strict* half of `y = floor(x)` / `x < y` has no exact MIP encoding; the non-strict halves are already handled |
+| **2-D element, nonshifted** | 3: `array_var_{int,bool,float}_element2d_nonshifted` | the reader keeps only the first dimension's index set, so the nonshifted offset of the second index cannot be recovered (§10.5) |
+
+Everything else in the union is implemented, including all 7 `ortools_*`
+scheduling/flow builtins, `diffn_k`, `regular`, `table`, `circuit`, `gcc`,
+`nvalue`, `lex_*`, `disjunctive*`, `cumulative*`, `span`, `value_precede`,
+`alldifferent_except`.  Two candidates that an earlier diff listed as missing
+turn out to need no work: `redundant_constraint` and
+`symmetry_breaking_constraint` are *annotations*, never constraint items, and
+`fznsolve` already parses and ignores them (`x=1` for a pinned model with both
+attached).  `fzn_network_flow` / `fzn_network_flow_cost` are forwarding
+definitions (`min(index_set(balance))` as the base node) over the
+`ortools_network_flow*` encoders that already exist.
+
+### 10.2 Three soundness defects the audit found, and their fixes
+
+Missing features are cheap to live with; a *wrong* answer is not.  The audit
+found three paths where an unsupported construct was answered anyway:
+
+1. **`var set of 1..4: S` was rejected by the reader, exit 1, no output.**
+   The declaration parser accepted `int`/`float`/`bool` only, so `fz_read`
+   returned −1 and the CLI printed nothing at all — a MiniZinc driver cannot
+   tell that from a crash, and it reads like "no solution".  The parser now
+   recognises set-typed declarations (`var set of`, `set of`, and arrays of
+   either), records `FZModel.has_set_decl`, skips the declaration, and
+   `fz_solve` answers `=====UNKNOWN=====` up front — no constraint is ever
+   interpreted under a guessed type.
+2. **`fzn_all_different_set` was answered SAT with a fabricated witness.**
+   The CP all-different heuristic tested
+   `strstr(p,"all_different") || strstr(p,"alldifferent")`, which also matches
+   the *set* variant; the set constraint was encoded as an integer
+   all-different and a witness printed (`a=1; b=2` for a constraint about sets).
+   The test is now an exact-name whitelist (`all_different_int`,
+   `fzn_all_different_int`, `alldifferent_int`, `fzn_alldifferent_int`, and the
+   two bare names) and anything else leaves the heuristic inert.
+3. **`ortools_array_var_set_element` was encoded as an integer element.**
+   `strncmp(p,"ortools_array_",…) && strstr(p,"_element")` is a prefix
+   catch-all that swallows every future `ortools_array_*_element*` name,
+   including set-valued ones.  It is now the four exact names
+   (`ortools_array_int_element`, `ortools_array_var_int_element`,
+   `ortools_array_bool_element`, `ortools_array_var_bool_element`).
+
+Both recogniser bugs are the same anti-pattern — *matching a name you do not
+understand* — so `tools/fzn_builtin_audit.py` now checks the whole inventory:
+a name with no implementation literal must answer UNKNOWN.  Note that this class
+of bug is invisible to `fzn_globals_verify.py`, which only asks whether the
+models it generates are solved correctly.
+
+Gate: `fzn_unknown_pins: OK=62 WRONG=0 (31 cases × single/`-a`)`, of which the
+pre-change binary fails 9, and `fzn_builtin_audit: OK=179 WRONG=0 skipped=0
+declined=61/179`.  The pins also cover the deliberate declines (`float_sin`,
+`float_pow`, `float_floor`, `float_lt_reif`, `mzn_div`, `mzn_mod`, the
+seven `ortools_array_var_set_element`-style set builtins) plus three positive
+controls (`fzn_all_different_int`, `set_in(x,1..2)`, `fzn_diffn_k`) so the gate
+cannot pass by declining everything.
+
+### 10.3 Speed on the existing corpus
+
+`tools/cpsat_perf.py --reps 3` (OR-Tools 9.x, `minizinc --solver cp-sat`
+end-to-end, CP-SAT `workers=1`, same `.fzn`, engine time excluding process
+startup):
+
+| | fznsolve | CP-SAT | ratio |
+|---|---|---|---|
+| 45 gated instances, **geomean** | — | — | **0.078x** (we are ~13x faster) |
+| 45 gated, median / worst / best row | — | — | 0.062x / 2.02x / 0.001x |
+| 45 gated, total (end-to-end, incl. 1.27 ms floor) | 120.7 ms | 2418.8 ms | 0.050x |
+| gated rows at least as fast as CP-SAT | 39/45 | | |
+
+Representative engine-vs-engine rows (`fznsolve` / CP-SAT): `cumulative_opt_16`
+2.37 / 1742.7 ms (728x), `circuit_22` 0.52 / 45.8 ms (87x), `nqueens_24`
+2.03 / 29.3 ms (14x), `magic_square_4` 0.42 / 19.4 ms (47x), `gcc_40`
+0.20 / 11.2 ms (57x), `element_24` 0.87 / 14.9 ms (17x), `nqueens_8`
+0.43 / 4.64 ms (11x), `diffn_6` 0.11 / 3.70 ms (33x).  The wins are not
+uniform: they come from exact encodings on instances where CP-SAT's
+propagation does per-element work (scheduling tables, element, circuit, gcc)
+while the same instances are a few hundred MIP rows here.  Rows with both
+times under ~2 ms (`subset_sum_*`, `arith_*`, `sudoku_9x9_unsat`,
+`alldiff_pigeonhole_*`) are process-startup dominated and only reported.
+
+Where we are behind — 6 rows, ungated, 20.2x in total:
+
+| instance | fznsolve | CP-SAT | ratio | note |
+|---|---|---|---|---|
+| `jobshop_5x5` | 23.4 ms | 3.74 ms | 6.3x | first solution |
+| `jobshop_6x6` | 26.8 ms | 6.55 ms | 4.1x | first solution |
+| `jobshop_7x7` | 34.5 ms | 9.90 ms | 3.5x | first solution |
+| `jobshop_8x8` | 3379 ms | 27.2 ms | 124x | incumbent; objective == optimum |
+| `jobshop_10x10` | 7201 ms | 451 ms | 16.0x | incumbent; objective 1.043x optimum |
+| `alldiff_sat_320` | 9.41 ms | 10.83 ms | 0.87x | (now ahead; kept ungated as noise-bound) |
+
+The job-shop rows are a search-quality gap, not a coverage gap: the incumbent
+is optimal on 8x8 and 4.3% off on 10x10, and the models are fully supported
+(`disjunctive`/`cumulative` + makespan objective).  CP-SAT reaches the same
+incumbent two orders of magnitude faster because its LP-free propagation +
+clause learning prune the makespan lower bound far harder than the
+time-tabling propagator with GRASP dives and tabu local search
+(§8.3) does.  That is the single largest remaining performance item, and it is
+a different project from the vocabulary gaps: closing it means either a
+stronger makespan lower bound (edge-finding/energetic reasoning) or
+restart-based search with nogood recording.
+
+### 10.4 What is *not* a gap, so nobody re-opens it
+
+* `redundant_constraint`, `symmetry_breaking_constraint` — annotations;
+  parsed and ignored (probe OK).
+* `fzn_network_flow`, `fzn_network_flow_cost`, `fzn_cumulative_opt`,
+  `fzn_disjunctive_opt`, `fzn_disjunctive_strict_opt`, `fzn_nvalue_reif`,
+  `fzn_global_cardinality*` — definitions with bodies in the cp-sat library:
+  `mzn2fzn` inlines them into the `ortools_*` names that are implemented.
+* `bool_*_imp`, `array_bool_*_imp`, `bool_clause_imp` — *commented out* in
+  `redefinitions-2.0.mzn`: cp-sat itself declines them, so MiniZinc
+  decomposes them into clauses before emitting `.fzn`.
+* `str_*` (`str_eq`, `str_nfa`, `str_dfa`, …) — MiniZinc's `nostrings.mzn`
+  makes cp-sat reject strings, and this bridge does too; not a cp-sat gap.
+
+### 10.5 If the gaps are to be closed, in this order
+
+1. **Set domains** (28 names, the only structural hole in the cp-sat
+   vocabulary — 4/58 missing all live here).  `fz_read` needs a set kind
+   (`var set of 1..n` over a small universe), plus a bit-vector or
+   int-array-union representation and exact encodings for `set_card`,
+   the relation set and `*_set_element`.  Only feasible for small universes;
+   anything larger must stay UNKNOWN.  Estimated 3–4 focused sessions and a
+   new brute-force generator for every predicate.
+2. **2-D element, nonshifted** (3 names).  Smallest real feature: store both
+   index sets per array declaration, then reuse the existing 2-D element
+   encoding with the offsets `(i1-l1)*n2 + (i2-l2) + 1`.  Needs
+   `parse_array2d` to keep `l1,u1,l2,u2` and a pin family per element type.
+   Estimated one session.
+3. **Float functions** (22 names).  `pow`/`sqrt`/`ln` are already declined by
+   design in the nonlinear path (§2); the trig ones have no exact MIP row at
+   all.  The only honest increments are `float_ceil`/`float_floor`/`float_round`
+   over *bounded integer* `y` via a disjunction per candidate value — exact,
+   but O(domain) rows, so gate it behind a small-domain cap.
+4. **Job-shop search** (§10.3): the 124x/16x incumbent gap.  Largest payoff
+   (it is the only place we lose by >6x on a supported model) and independent
+   of 1–3.

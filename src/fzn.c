@@ -407,6 +407,24 @@ static int annotation_range(const char*s,double*lo,double*hi)
     *lo=a;*hi=b;return 0;
 }
 
+/* Skip a declaration we cannot represent (set-typed) up to and including its
+   terminating `;`, keeping bracket nesting in mind.  Returns the token index
+   just past it. */
+static int fz_skip_decl_to_semicolon(Token*toks,int nt,int ti)
+{
+    int depth=0;
+    while(ti<nt){
+        if(toks[ti].kind==TK_SYM){
+            const char*txt=toks[ti].text;
+            if(strcmp(txt,"[")==0||strcmp(txt,"{")==0||strcmp(txt,"(")==0)depth++;
+            else if(strcmp(txt,"]")==0||strcmp(txt,"}")==0||strcmp(txt,")")==0){ if(depth>0)depth--; }
+            else if(strcmp(txt,";")==0 && depth==0) return ti+1;
+        }
+        ti++;
+    }
+    return ti;
+}
+
 int fz_read(const char*path,FZModel*m)
 {
     if(!path||!m)return -1;
@@ -478,6 +496,16 @@ int fz_read(const char*path,FZModel*m)
                 }
                 continue;
             }
+            /* Set-typed declarations have no representation in this bridge:
+               record the fact and skip the declaration.  fz_solve then answers
+               UNKNOWN -- previously the reader failed outright on
+               `var set of 1..4: S` and the CLI exited 1 with no verdict line
+               at all, which a MiniZinc driver cannot tell from a crash. */
+            if(is_kw(kw,"set")||(is_kw(kw,"var")&&ti<nt&&is_kw(toks[ti].text,"set"))){
+                m->has_set_decl=1;
+                ti=fz_skip_decl_to_semicolon(toks,nt,ti);
+                continue;
+            }
             if(is_kw(kw,"par")||is_kw(kw,"var")||is_kw(kw,"array")||
                is_kw(kw,"int")||is_kw(kw,"float")||is_kw(kw,"bool")){
                 /* Default to a parameter; `var` or `array ... of var` makes it
@@ -512,6 +540,12 @@ int fz_read(const char*path,FZModel*m)
                 }
                 /* optional 'var' before the type (array ... of var int) */
                 if(ti<nt&&is_kw(toks[ti].text,"var")){ is_var=1; d->is_var=1; ti++; }
+                if(ti<nt&&is_kw(toks[ti].text,"set")){
+                    /* array [..] of set of .. : unsupported element type */
+                    m->has_set_decl=1;
+                    ti=fz_skip_decl_to_semicolon(toks,nt,ti);
+                    continue;
+                }
                 if(ti<nt&&toks[ti].kind==TK_IDENT){
                     if(is_kw(toks[ti].text,"int"))d->kind=FZ_K_INT;
                     else if(is_kw(toks[ti].text,"float"))d->kind=FZ_K_FLOAT;
@@ -1196,9 +1230,17 @@ static int csp_try_alldiff(const FZModel *m, double *out){
     int unsupported=0;
     for(FZConstr *c=m->constr;c;c=c->next){
         const char *p=c->pred;
-        int is_alldiff = (strstr(p,"all_different")!=NULL || strstr(p,"alldifferent")!=NULL);
-        // normalize: exclude except_0 which we don't handle here (handled via MIP)
-        if(is_alldiff && strstr(p,"except")!=NULL) { unsupported=1; break; }
+        /* Exact names only.  A substring test (`strstr(p,"all_different")`)
+           also matched the *set* variants -- `fzn_all_different_set` was read
+           as an integer all_different and the model was answered SAT with a
+           fabricated witness for a constraint this bridge cannot represent.
+           Any name not listed here leaves the heuristic inert. */
+        int is_alldiff = (strcmp(p,"all_different_int")==0 ||
+                          strcmp(p,"fzn_all_different_int")==0 ||
+                          strcmp(p,"alldifferent_int")==0 ||
+                          strcmp(p,"fzn_alldifferent_int")==0 ||
+                          strcmp(p,"all_different")==0 ||
+                          strcmp(p,"alldifferent")==0);
         if(is_alldiff){
             Lin *arr; int narr;
             if(parse_array((FZModel*)m,c->args[0],&arr,&narr)!=0){ unsupported=1; break; }
@@ -3828,7 +3870,13 @@ reg_done:
 
     /* ortools_array_{int,var_int,bool,var_bool}_element(idx, index_set_of_x, x, c):
        c = x[idx] where idx ranges over index_set_of_x (x physically 1-based). */
-    if(strncmp(p,"ortools_array_",14)==0 && strstr(p,"_element")!=NULL){
+    /* Exact names: the prefix catch-all (`ortools_array_*_element`) also
+       matched ortools_array_var_set_element and encoded a set-valued element
+       as an integer one. */
+    if(strcmp(p,"ortools_array_int_element")==0||
+       strcmp(p,"ortools_array_var_int_element")==0||
+       strcmp(p,"ortools_array_bool_element")==0||
+       strcmp(p,"ortools_array_var_bool_element")==0){
         if(c->nargs<4)return -1;
         Lin il; if(parse_lin(m,c->args[0],&il)!=0)return -1;
         Lin *arr; int narr;
@@ -5561,6 +5609,10 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     sol->node_limit = node_limit_in;
     sol->all_solutions = all_sol_in;
     if(!m||m->nvars<0||m->ndecl<0){sol->status=3;return;}
+    /* A set-typed declaration was present (see FZModel.has_set_decl): the model
+       mentions values this bridge cannot represent, so no verdict beyond
+       UNKNOWN is defensible -- in particular no heuristic may fill in for it. */
+    if(m->has_set_decl){sol->status=2;return;}
     int nv=m->nvars; sol->nvars=nv; sol->x=(double*)psolve_calloc((size_t)(nv?nv:1),sizeof(double));
     /* Try the finite-domain CP engine first for pure integer satisfaction
        (solve satisfy) CSPs with combinatorial/nonlinear predicates; it solves
