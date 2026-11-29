@@ -889,3 +889,17 @@ constant `x` over variable and parameter sets, `_reif`, array elements,
 `fzn_disjoint`, 2-D element), and is part of `test.sh`; the pins in
 `tools/fzn_unknown_pins.py` and the audit
 (`declined=33/179`, `cp-sat 58/58`) are unchanged in kind.
+
+
+## 12. Pure SAT, measured (see docs/SAT_GAP.md)
+
+`fznsolve` is not a SAT solver: `bool_clause` models go to the CP engine's
+unit-propagation loop (full rescan, per-branch domain copy, MRV branching, no
+learning/restarts/phase saving) and fall back to LP-based MIP branch-and-bound,
+whose default 2·10⁵-node cap turns provable instances into `=====UNKNOWN=====`.
+Measured against CaDiCaL on the standard families: 4.6x on php8_7 up to 1.8·10⁴x
+on random 3-SAT at 125 variables, with trees 450x larger and nodes ~30 µs
+instead of ~0.3 µs.  `tools/sat_gap_bench.py` reproduces the whole table and
+fails on any verdict mismatch; `docs/SAT_GAP.md` lists the missing mechanisms
+and the fix order (CDCL core, then watched literals/trail in the CP clause
+path, then keeping mixed models out of the LP lane).
