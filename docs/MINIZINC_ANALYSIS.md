@@ -691,18 +691,23 @@ matching the audit inventory against every predicate-name literal in
 
 | vocabulary | implemented | missing |
 |---|---|---|
-| cp-sat bare builtins | **54 / 58** | 4 |
-| MiniZinc std builtins | **70 / 127** | 57 |
-| union (179 names) | **118 / 179** | 61 |
+| cp-sat bare builtins | **58 / 58** | 0 |
+| MiniZinc std builtins | **94 / 127** | 33 |
+| union (179 names) | **146 / 179** | 33 |
 
-Every one of the 61 missing names answers `=====UNKNOWN=====` (verified by the
-audit, not assumed), and they collapse into three features, not 61 problems:
+Every one of the 33 missing names answers `=====UNKNOWN=====` (verified by the
+audit, not assumed).  The whole cp-sat vocabulary is covered: the four cp-sat
+names that used to be missing were all set builtins, and set domains landed in
+§10.6.  What is left is one set name and 32 float names:
 
-| feature | names | why it is one project |
+| feature | names | why it is still declined |
 |---|---|---|
-| **set domains** | 28: `fzn_all_disjoint`, `fzn_disjoint`, `fzn_partition_set`, `ortools_array_var_set_element`, `array_set_element`, `array_var_set_element[_nonshifted\|2d_nonshifted]`, `set_card`, `set_diff`, `set_eq[_reif]`, `set_intersect`, `set_le[_reif]`, `set_lt[_reif]`, `set_ne[_reif]`, `set_subset[_reif]`, `set_superset[_reif]`, `set_symdiff`, `set_union`, `float_set_in` | the *reader* has no set type at all (10.2); every one of these is a view of `var set of int` |
-| **float arithmetic** | 32: the 22 `float_*` functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `log2`, `log10`, `sqrt`, `pow`, `ceil`, `floor`, `round`, `dom`) and the 10 strict/reified comparisons (`float_eq_reif`, `float_le_reif`, `float_lt_reif`, `float_ne[_reif]`, `float_lin_eq/le/lt/ne[_reif]`) | transcendentals are not LP rows, and the *strict* half of `y = floor(x)` / `x < y` has no exact MIP encoding; the non-strict halves are already handled |
-| **2-D element, nonshifted** | 3: `array_var_{int,bool,float}_element2d_nonshifted` | the reader keeps only the first dimension's index set, so the nonshifted offset of the second index cannot be recovered (§10.5) |
+| **float transcendentals** | 19: `float_{sin,cos,tan,asin,acos,atan,sinh,cosh,tanh,asinh,acosh,atanh,exp,ln,log2,log10,sqrt,pow}` | no linear row exists; the nonlinear path already declines these by design (§2), and answering would be a guess |
+| **float strict / reified comparisons** | 10: `float_ne[_reif]`, `float_lin_ne[_reif]`, `float_{lt,le,eq}_reif`, `float_lin_{lt,le,eq}_reif` | the complement of every non-strict row is an *open* set, so `b=0` needs a strict row; same reason `float_lt`/`float_lin_lt` are declined — no arbitrary epsilon is invented |
+| **`floor`/`ceil`/`round`** | 3 | `y = floor(x)` for continuous `x` needs the strict half `x < y+1`; with an integral `x` the compiler already folds it |
+| **`float_dom`** | done | closed union of intervals, encoded exactly (§10.6) |
+| **`float_set_in`** | 1 | needs a *float* set literal; the reader's set universes are integer (`set of int: S`), so the declaration is declined first |
+| **2-D set element** | 1: `array_var_set_element2d_nonshifted` | 2-D arrays of sets are declined at declaration time: the membership columns are laid out flat and every set-element encoder resolves one index (`§10.6`) |
 
 Everything else in the union is implemented, including all 7 `ortools_*`
 scheduling/flow builtins, `diffn_k`, `regular`, `table`, `circuit`, `gcc`,
@@ -817,25 +822,70 @@ restart-based search with nogood recording.
 * `str_*` (`str_eq`, `str_nfa`, `str_dfa`, …) — MiniZinc's `nostrings.mzn`
   makes cp-sat reject strings, and this bridge does too; not a cp-sat gap.
 
-### 10.5 If the gaps are to be closed, in this order
+### 10.5 Closing the gaps: what landed, and what is left
 
-1. **Set domains** (28 names, the only structural hole in the cp-sat
-   vocabulary — 4/58 missing all live here).  `fz_read` needs a set kind
-   (`var set of 1..n` over a small universe), plus a bit-vector or
-   int-array-union representation and exact encodings for `set_card`,
-   the relation set and `*_set_element`.  Only feasible for small universes;
-   anything larger must stay UNKNOWN.  Estimated 3–4 focused sessions and a
-   new brute-force generator for every predicate.
-2. **2-D element, nonshifted** (3 names).  Smallest real feature: store both
-   index sets per array declaration, then reuse the existing 2-D element
-   encoding with the offsets `(i1-l1)*n2 + (i2-l2) + 1`.  Needs
-   `parse_array2d` to keep `l1,u1,l2,u2` and a pin family per element type.
-   Estimated one session.
-3. **Float functions** (22 names).  `pow`/`sqrt`/`ln` are already declined by
-   design in the nonlinear path (§2); the trig ones have no exact MIP row at
-   all.  The only honest increments are `float_ceil`/`float_floor`/`float_round`
-   over *bounded integer* `y` via a disjunction per candidate value — exact,
-   but O(domain) rows, so gate it behind a small-domain cap.
-4. **Job-shop search** (§10.3): the 124x/16x incumbent gap.  Largest payoff
-   (it is the only place we lose by >6x on a supported model) and independent
-   of 1–3.
+Items 1–2 of the original plan are done; the float item is done as far as it can
+be done honestly.  The order still reflects payoff, not effort.
+
+1. **Set domains — done (§10.6).**  All 27 set-typed builtins of the union
+   answer exactly over small universes (`var set of 1..n`, `n ≤ 128`, at most 64
+   sets and 4096 auxiliary columns per model), including the reified relation
+   family and both element forms.  The one name that stays declined is
+   `array_var_set_element2d_nonshifted`: 2-D arrays of sets are refused at
+   declaration time rather than allocated as if they were 1-D.
+2. **2-D element, nonshifted — done (§10.6).**  `array_var_{int,bool,float}_
+   element2d_nonshifted` encode through one selector per cell, with both index
+   sets taken from the declaration (or from the `array2d(...)` literal) and
+   row-major flattening.
+3. **Float functions — as far as it goes.**  `float_dom` is now exact (closed
+   union of intervals, no epsilon).  The rest stays declined on purpose:
+   `floor`/`ceil`/`round` of a *continuous* `x` and the reified/strict
+   comparisons all need an open row (`x < y+1`, `x ≠ y`, `b=0 ⇒ lin > 0`), and
+   the project does not invent an epsilon to close an open set — that is the
+   same rule that keeps `float_lt`/`float_lin_lt` UNKNOWN.  The earlier note
+   that `floor`/`ceil`/`round` could be made exact "via a disjunction per
+   candidate value" was wrong: the disjunction still ends in a strict boundary,
+   so it would only move the epsilon into the encoding.  The 19 transcendentals
+   have no linear row at all.
+4. **Job-shop search** (§10.3): the 124x/16x incumbent gap.  Largest remaining
+   payoff (it is the only place we lose by >6x on a supported model) and
+   independent of 1–3.
+
+### 10.6 The set layer, and the two encodings it brought
+
+`var set of 1..n` over a small universe is represented by one 0/1 column per
+(value, set) pair; a parameter set is a bit mask, and a value outside the
+universe is the constant 0, so membership never needs a special case.  Every
+set predicate is a row (family) over those columns:
+
+| construct | rows |
+|---|---|
+| `set_card(S, k)` | `Σ_v m(S,v) = k` |
+| `set_eq` / `set_ne` | `Σ_v xor(S,T,v) = 0` / `≥ 1`, via a per-value xor column |
+| `set_le` (subset), `set_lt` (proper) | `Σ_v (A\B) = 0`, plus a witness `g = a(1-b)` and `Σ g ≥ 1` |
+| `set_subset` / `set_superset` (with `swap`) | the same two rows, argument order swapped |
+| `set_union`, `set_intersect`, `set_diff`, `set_symdiff` | per value `= max`, `= min`, `= a(1-b)`, `= a+b-2ab` |
+| `fzn_disjoint`, `fzn_all_disjoint` | per value `a+b ≤ 1` |
+| `set_in(x, S)` | `x = Σ_v v·z_v`, `Σ z_v = 1`, `z_v ≤ m(S,v)` |
+| `*_set_element(i, [S], T)` | one selector per set, `Σ z = 1`, `i = Σ (lo+k)·z_k`, and per value `m(T,v) = Σ_k z_k·m(S_k,v)` |
+| `_reif` variants | the same rows with the reif literal added on the *false* side only |
+
+The element form is where the two reader bugs of this section lived: an element
+index was applied twice (once by the caller, once because the stored element
+already carried its absolute offset), which silently bound `xs[1]` to
+`xs[2]`'s column.  Elements now store absolute bases, and every encoder takes
+only the *value* index, never a second element offset.
+
+`array_var_{int,bool,float}_element2d_nonshifted` uses the same selector idea
+without the set columns: `Σ z = 1`, `i1 = Σ (l1+r)·z`, `i2 = Σ (l2+c)·z`, and
+`v = Σ z·cell` (or one big-M window per cell when the entries are not
+constants).  `fz_read` now keeps both index sets (`index_lo2`/`n2`) and
+`parse_array2d` supplies them for the literal form.
+
+Gates: `tools/fzn_set_verify.py` compares the *whole solution set* of small set
+models against a brute-force enumerator over all set pairs (19 generator
+families: set ops, the relation family, `set_card`, `set_in` with variable and
+constant `x` over variable and parameter sets, `_reif`, array elements,
+`fzn_disjoint`, 2-D element), and is part of `test.sh`; the pins in
+`tools/fzn_unknown_pins.py` and the audit
+(`declined=33/179`, `cp-sat 58/58`) are unchanged in kind.

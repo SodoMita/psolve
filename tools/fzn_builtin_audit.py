@@ -56,7 +56,7 @@ DOM = (1, 3)       # integer domain for synthesized variables
 # ---------------------------------------------------------------------------
 def handled_names():
     lit = set()
-    for rel in ("src/fzn.c", "src/fz_cp.inc"):
+    for rel in ("src/fzn.c", "src/fz_cp.inc", "src/fz_set.inc"):
         text = open(os.path.join(ROOT, rel), errors="ignore").read()
         for m in re.finditer(r'(?:strcmp|strncmp|cp_pred_is)\s*\(\s*[^,]+,\s*"([^"]+)"', text):
             lit.add(m.group(1))

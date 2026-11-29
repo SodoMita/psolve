@@ -38,6 +38,8 @@ typedef struct {
     int   is_array;    /* 1 = array decl */
     int   n;           /* number of elements (array) or 1 (scalar) */
     int   index_lo;    /* FlatZinc lower array index (1 for scalars/default arrays) */
+    int   index_lo2;   /* second dimension's lower index (2-D arrays), 1 if unused */
+    int   n2;          /* second dimension's extent (2-D arrays), 0 if unused */
     int   base_idx;    /* first solver index for owned contiguous vars */
     int   is_output;   /* ::output_var / ::output_array */
     /* An initialized var declaration is an alias/view in FlatZinc.  Each
@@ -54,6 +56,18 @@ typedef struct {
     int   has_lo, has_hi;   /* any element has a bound */
     long  *setvals; int nset;  /* exact set domain (if gapped), for SOS1 */
     int is_alias;      /* var-array that aliases already-declared vars */
+    /* Set-typed declaration: `set of <universe>`, `var set of <universe>`, or
+       an array of either.  A set variable is one 0/1 membership column per
+       (element, universe value): column base_idx + e*vw + (v - set_lo).  A
+       parameter set keeps its bits in pset (n*vw bytes).  setmask marks the
+       values the declared universe allows (NULL = every value in lo..hi).
+       has_set_decl is set instead when a set declaration cannot be
+       represented at all; fz_solve then answers UNKNOWN. */
+    int  is_set;
+    int  vw;                 /* universe values per element (hi-lo+1) */
+    long set_lo, set_hi;     /* universe bounds */
+    unsigned char *pset;     /* parameter sets: n*vw membership bits */
+    unsigned char *setmask;  /* var sets: allowed-value mask (NULL = all) */
 } FZDecl;
 
 typedef struct {

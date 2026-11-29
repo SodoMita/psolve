@@ -55,6 +55,7 @@ def run_fzn(text, *options, timeout=90):
 # Cases: (label, FlatZinc text, expected verdict)
 #   "UNKNOWN" -- unsupported feature, must be declined honestly
 #   "SAT"     -- supported feature, control that the harness can tell them apart
+#   "UNSAT"   -- supported model with no solution (no block, UNSATISFIABLE line)
 # ---------------------------------------------------------------------------
 def _set_decl(cons):
     return ("var set of 1..4: S :: output_var;\n"
@@ -77,12 +78,15 @@ def _float_pair(cons):
 
 
 CASES = [
-    # ---- set variables: the bridge has no set domain ----------------------
-    ("set_var_card", _set_decl("set_card(S, 2)"), "UNKNOWN"),
-    ("set_var_in", _set_decl("set_in(1, S)"), "UNKNOWN"),
+    # ---- set variables: supported (see tools/fzn_set_verify.py) ----------
+    ("set_var_card", _set_decl("set_card(S, 2)"), "SAT"),
+    ("set_var_in", _set_decl("set_in(1, S)"), "SAT"),
     ("set_array_decl",
      "array [1..2] of var set of 1..4: S :: output_array([1..2]);\n"
-     "constraint fzn_all_disjoint(S);\nsolve satisfy;\n", "UNKNOWN"),
+     "constraint fzn_all_disjoint(S);\nsolve satisfy;\n", "SAT"),
+    ("set_var_card_unsat", _set_decl("set_card(S, 9)"), "UNSAT"),
+    # ---- set predicates called with the wrong argument types still decline
+    # (an int where a set belongs must never be read as a membership bit) --
     ("fzn_all_different_set", _int_pair("fzn_all_different_set([a, b])"), "UNKNOWN"),
     ("fzn_all_equal_set", _int_pair("fzn_all_equal_set([a, b])"), "UNKNOWN"),
     ("fzn_all_disjoint", _int_pair("fzn_all_disjoint([a, b])"), "UNKNOWN"),
@@ -96,6 +100,23 @@ CASES = [
      _int_pair("array_var_set_element_nonshifted(a, [1, 2], b)"), "UNKNOWN"),
     ("ortools_array_var_set_element",
      _int_pair("ortools_array_var_set_element(a, 1..2, [1, 2], b)"), "UNKNOWN"),
+    # ---- 2-D element (docs/MINIZINC_ANALYSIS.md §10.6): the integer form is
+    # implemented through one selector per cell, the set form is not -- a 2-D
+    # array of sets is refused at declaration time, so it must stay UNKNOWN.
+    ("array_var_int_element2d_nonshifted",
+     "var 0..1: i :: output_var;\nvar 2..3: j :: output_var;\n"
+     "var 0..2: v :: output_var;\n"
+     "constraint array_var_int_element2d_nonshifted(i, j, "
+     "array2d(0,1,2,3,[1, 2, 0, 1]), v);\nsolve satisfy;\n", "SAT"),
+    ("array_var_set_element2d_nonshifted",
+     "array [1..2, 1..2] of var set of 1..2: S :: output_array([1..2, 1..2]);\n"
+     "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+     "var set of 1..2: T :: output_var;\n"
+     "constraint array_var_set_element2d_nonshifted(i, j, S, T);\n"
+     "solve satisfy;\n", "UNKNOWN"),
+    # float_dom is exact but continuous, so it cannot be pinned here: `-a`
+    # over a real variable has infinitely many solutions and must decline.
+    # It is covered by tools/fzn_builtin_audit.py (implemented) instead.
     # ---- float functions a linear row cannot state exactly ----------------
     ("float_sin", _float_pair("float_sin(x, y)"), "UNKNOWN"),
     ("float_exp", _float_pair("float_exp(x, y)"), "UNKNOWN"),
@@ -141,19 +162,27 @@ CASES = [
 ]
 
 
-def classify(out, expect_sat_block):
-    """Returns (ok, reason) for one run of `out`."""
+def classify(out, expect):
+    """Returns (ok, reason) for one run of `out` against the expected verdict."""
     blocks = out.count(BLOCK)
     has_unknown = UNKNOWN in out
     has_complete = COMPLETE in out
     has_unsat = UNSAT in out
     if has_unknown and (blocks or has_complete or has_unsat):
         return False, "UNKNOWN printed together with a solution/other verdict"
-    if expect_sat_block:
+    if expect == "SAT":
         if has_unknown or has_unsat:
             return False, "declined but the feature is supported"
         if blocks == 0:
             return False, "no solution block printed"
+        return True, ""
+    if expect == "UNSAT":
+        if has_unknown:
+            return False, "declined but the model is a supported UNSAT"
+        if blocks:
+            return False, f"printed {blocks} solution block(s) for an UNSAT model"
+        if not has_unsat:
+            return False, "no UNSATISFIABLE line printed"
         return True, ""
     if blocks:
         return False, f"printed {blocks} solution block(s) for an unsupported feature"
@@ -180,7 +209,7 @@ def main():
                       f"({tail}) -> WRONG")
                 wrong += 1
                 continue
-            good, why = classify(proc.stdout, expect == "SAT")
+            good, why = classify(proc.stdout, expect)
             if good:
                 ok += 1
                 if verbose:

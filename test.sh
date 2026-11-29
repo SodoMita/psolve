@@ -480,6 +480,15 @@ python3 tools/fzn_globals_verify.py 20 20261102 || { echo "fzn_globals_verify: F
 # was answered SAT by a substring match in the CP all-different heuristic, and
 # ortools_array_var_set_element was encoded as an integer element by a prefix
 # catch-all.  Discriminating: on the pre-change binary 9/62 checks fail.
+# Set domains and the 2-D element family (docs/MINIZINC_ANALYSIS.md §10.6):
+# randomized differential against a brute-force enumerator over every set pair,
+# with *exact solution-set equality* rather than SAT/UNSAT agreement.  19
+# generator families: the set operations, the relation family and its reified
+# forms, set_card, set_in (var and constant x, var and parameter sets),
+# array set elements, fzn_disjoint, 2-D element.
+# A wrong row here is a wrong answer, not a slow one, so this is a hard gate.
+python3 tools/fzn_set_verify.py 6 7 || { echo "fzn_set_verify: FAIL"; exit 1; }
+
 python3 tools/fzn_unknown_pins.py || { echo "fzn_unknown_pins: FAIL"; exit 1; }
 
 # Mechanical audit of the whole builtin inventory (179 names extracted from the

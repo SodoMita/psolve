@@ -85,6 +85,11 @@ static void lin_free(Lin*l){psolve_free(l->idx);psolve_free(l->coef);}
 typedef struct { int is_array; int n; Lin*els; } Expr;
 static Expr parse_expr(const char*s,size_t*pos,FZModel*m,int*err);
 FZDecl* find_decl(FZModel*m,const char*name);
+/* Integer/float expression resolution must never pick up a set declaration:
+   its columns are membership bits, not a value, so a set name in arithmetic
+   position is a type error that has to surface as UNKNOWN instead of silently
+   reading bit 0 of the set. */
+static FZDecl* find_decl_scalar(FZModel*m,const char*name);
 static void expr_free2(Expr*e);
 
 static Expr parse_primary(const char*s,size_t*pos,FZModel*m,int*err)
@@ -121,7 +126,7 @@ static Expr parse_primary(const char*s,size_t*pos,FZModel*m,int*err)
                 expr_free2(&ix);*err=1;return e;
             }
             long ival=(long)llround(ix.els[0].constant);expr_free2(&ix);
-            FZDecl*d=find_decl(m,name);
+            FZDecl*d=find_decl_scalar(m,name);
             int elem=d?(int)(ival-d->index_lo):-1;
             if(!d||!d->is_array||elem<0||elem>=d->n){*err=1;return e;}
             if(d->is_var){
@@ -135,7 +140,7 @@ static Expr parse_primary(const char*s,size_t*pos,FZModel*m,int*err)
                 }
             } else e.els[0].constant = d->par?d->par[elem]:(d->par_int?d->par_int[elem]:0);
             return e;}
-        FZDecl*d=find_decl(m,name);
+        FZDecl*d=find_decl_scalar(m,name);
         if(d){
             if(d->is_var){
                 if(d->alias_idx){
@@ -179,9 +184,25 @@ static int parse_lin(FZModel*m,const char*s,Lin*out)
     *out=e.els[0]; psolve_free(e.els);
     return 0;
 }
+static int fz_parse_array2d(FZModel*m,const char*s,Lin**out,int*n1,int*n2);
+static int fz_array2d_dims(FZModel*m,const char*txt,long*l1,long*n1,long*l2,long*n2);
+/* Row-major cell count of a declaration: a 2-D array stores n*n2 cells. */
+static int fz_decl_cells(const FZDecl*d){return d->n*(d->n2>0?d->n2:1);}
 /* parse an array expression into an array of Lin */
 static int parse_array(FZModel*m,const char*s,Lin**out,int*outn)
 {
+    /* A row-major `array2d(l1,u1,l2,u2,[..])` literal flattens here; the
+       dimension counts travel with the declaration or the caller's own
+       fz_array2d_dims call, never with this element list. */
+    {
+        const char*q=s;
+        while(*q==' '||*q=='\t')q++;
+        if(strncmp(q,"array2d(",8)==0){
+            Lin*els=NULL;int e1=0,e2=0;
+            if(fz_parse_array2d(m,s,&els,&e1,&e2)!=0)return -1;
+            *out=els;*outn=e1*e2;return 0;
+        }
+    }
     /* An array argument may be a bare identifier naming a previously-declared
        array: a par array (e.g. X_INTRODUCED_1_ = [1,1]) or a var array that
        aliases introduced vars (e.g. x = [X0,X1,..]).  Resolve to elements. */
@@ -193,12 +214,13 @@ static int parse_array(FZModel*m,const char*s,Lin**out,int*outn)
             name[k]=0;
             while(isspace((unsigned char)*p))p++;
             if(*p=='\0'||*p==';'){   /* it's just an identifier */
-                FZDecl*d=find_decl(m,name);
+                FZDecl*d=find_decl_scalar(m,name);
                 if(d&&d->is_array){
+                    int cells=fz_decl_cells(d);
                     if(d->par){   /* par array of constants */
-                        *outn=d->n;
-                        *out=(Lin*)psolve_malloc((size_t)(d->n?d->n:1)*sizeof(Lin));
-                        for(int i=0;i<d->n;i++){
+                        *outn=cells;
+                        *out=(Lin*)psolve_malloc((size_t)(cells?cells:1)*sizeof(Lin));
+                        for(int i=0;i<cells;i++){
                             memset(&(*out)[i],0,sizeof(Lin));
                             (*out)[i].constant=d->par[i];
                         }
@@ -208,9 +230,9 @@ static int parse_array(FZModel*m,const char*s,Lin**out,int*outn)
                         /* A var array can be an exact view of a mixture of
                            introduced variables and fixed values after MiniZinc
                            constant propagation (e.g. x = [1,3]). */
-                        *outn=d->n;
-                        *out=(Lin*)psolve_malloc((size_t)(d->n?d->n:1)*sizeof(Lin));
-                        for(int i=0;i<d->n;i++){
+                        *outn=cells;
+                        *out=(Lin*)psolve_malloc((size_t)(cells?cells:1)*sizeof(Lin));
+                        for(int i=0;i<cells;i++){
                             memset(&(*out)[i],0,sizeof(Lin));
                             if(d->alias_idx){
                                 int av=d->alias_idx[i];
@@ -299,7 +321,7 @@ static int table_values(FZModel*m,const char*s,long**out,int*outn)
             name[k]=0;
             while(*p==' ')p++;
             if(*p=='\0'||*p==';'){
-                FZDecl*d=find_decl(m,name);
+                FZDecl*d=find_decl_scalar(m,name);
                 if(d&&d->is_array){
                     if(d->par_int){
                         *outn=d->n;
@@ -359,6 +381,10 @@ FZDecl*find_decl(FZModel*m,const char*name){
     for(int i=0;i<m->ndecl;i++)if(m->decls[i].name&&strcmp(m->decls[i].name,name)==0)return &m->decls[i];
     return NULL;
 }
+static FZDecl*find_decl_scalar(FZModel*m,const char*name){
+    FZDecl*d=find_decl(m,name);
+    return (d&&!d->is_set)?d:NULL;
+}
 
 static int is_kw(const char*s,const char*k){return s&&strcmp(s,k)==0;}
 
@@ -375,7 +401,7 @@ static int tok_int_value(FZModel*m,const Token*t,long*out)
 {
     if(t->kind==TK_INT){*out=t->ival;return 0;}
     if(t->kind==TK_IDENT){
-        FZDecl*d=find_decl(m,t->text);
+        FZDecl*d=find_decl_scalar(m,t->text);
         if(d&&!d->is_var&&!d->is_array&&d->par){
             double v=d->par[0];
             if(fabs(v-round(v))<=1e-12){*out=(long)llround(v);return 0;}  /* TOLSHEET TOL-FZN-ALIAS */
@@ -422,6 +448,271 @@ static int fz_skip_decl_to_semicolon(Token*toks,int nt,int ti)
         }
         ti++;
     }
+    return ti;
+}
+
+/* ------------------------------------------------------------------ */
+/* Set declarations and the set constraint layer                       */
+/*                                                                     */
+/* A set variable over the universe lo..hi is encoded as one 0/1       */
+/* membership column per universe value, so every set predicate becomes */
+/* a handful of linear rows -- exactly, with no relaxation:            */
+/*   membership(v) = column base + (v - lo)                            */
+/* A parameter set keeps its bits, so a membership test that involves */
+/* only constants folds to 0/1 and the encoders skip the row.  Any     */
+/* universe that cannot be resolved (a named type, more than 128       */
+/* values, more than 4096 membership columns per declaration) is       */
+/* declined at read time: fz_solve then reports UNKNOWN, never a       */
+/* guessed encoding.                                                   */
+/* ------------------------------------------------------------------ */
+
+/* Declared further down, next to the other set helpers. */
+static int fz_parse_int_set(const char *set,int cap,int *is_range_out,long *rlo_out,
+                            long *rhi_out,long **vals_out,int *nvals_out);
+#ifndef FZ_MAX_SET_ENUM
+#define FZ_MAX_SET_ENUM 1024
+#endif
+
+/* Universe of a set type: `1..4`, `{1,3,5}`.  *bits has hi-lo+1 bytes, 1
+   where the value belongs to the universe.  A named or otherwise
+   unresolvable universe returns -1. */
+static int fz_tok_universe(Token*toks,int nt,int*pti,long*lo,long*hi,unsigned char**bits)
+{
+    int ti=*pti;
+    long a=0,b=0; int is_range=0; long*vals=NULL; int nv=0;
+    if(ti<nt&&toks[ti].kind==TK_INT){
+        a=toks[ti].ival;
+        if(ti+2<nt&&toks[ti+1].kind==TK_SYM&&strcmp(toks[ti+1].text,"..")==0&&toks[ti+2].kind==TK_INT){
+            b=toks[ti+2].ival; ti+=3;
+        } else { b=a; ti++; }
+        is_range=1;
+    } else if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"{")==0){
+        ti++;
+        int cap=8;
+        vals=(long*)psolve_malloc((size_t)cap*sizeof(long));
+        while(ti<nt&&!(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"}")==0)){
+            if(toks[ti].kind==TK_INT){
+                if(nv>=cap){cap*=2;vals=(long*)psolve_realloc((void**)&vals,(size_t)cap*sizeof(long));}
+                vals[nv++]=toks[ti].ival;
+            } else { psolve_free(vals); return -1; }   /* ranges in an enum: decline */
+            ti++;
+        }
+        if(ti>=nt){psolve_free(vals);return -1;}
+        ti++;                                          /* '}' */
+    } else return -1;
+    if(is_range){
+        if(b<a)return -1;
+        *lo=a;*hi=b;
+        if(bits){
+            long n=b-a+1;
+            unsigned char*bs=(unsigned char*)psolve_malloc((size_t)n);
+            memset(bs,1,(size_t)n);
+            *bits=bs;
+        }
+    } else {
+        if(nv<=0){psolve_free(vals);return -1;}
+        long mn=vals[0],mx=vals[0];
+        for(int i=1;i<nv;i++){if(vals[i]<mn)mn=vals[i];if(vals[i]>mx)mx=vals[i];}
+        *lo=mn;*hi=mx;
+        if(bits){
+            unsigned char*bs=(unsigned char*)psolve_calloc((size_t)(mx-mn+1),1);
+            for(int i=0;i<nv;i++)bs[vals[i]-mn]=1;
+            *bits=bs;
+        }
+        psolve_free(vals);
+    }
+    *pti=ti;
+    return 0;
+}
+
+/* Split a FlatZinc list literal into its top-level elements, stripping the
+   enclosing brackets and an `array1d(<index set>, ...)` wrapper.  Returns 0
+   with nparts freshly allocated strings, or -1. */
+static int fz_split_list(const char*rhs,char***parts,int*nparts)
+{
+    const char*s=rhs;
+    while(*s==' '||*s=='\t')s++;
+    if(strncmp(s,"array1d(",8)==0){
+        const char*b=strchr(s,'[');
+        if(!b)return -1;
+        s=b;
+    }
+    size_t len=strlen(s);
+    while(len&&(s[len-1]==' '||s[len-1]=='\t'||s[len-1]=='\n'||s[len-1]=='\r'))len--;
+    if(len>=2&&s[0]=='['&&s[len-1]==']'){s++;len-=2;}
+    int cap=8,n=0;
+    char**v=(char**)psolve_malloc((size_t)cap*sizeof(char*));
+    int depth=0;
+    const char*start=s,*end=s+len;
+    for(const char*p=s;;p++){
+        int at_end=(p==end);
+        if(!at_end){
+            if(*p=='['||*p=='{'||*p=='(')depth++;
+            else if(*p==']'||*p=='}'||*p==')')depth--;
+        }
+        if(at_end||(*p==','&&depth==0)){
+            const char*a=start,*b=p;
+            while(a<b&&(*a==' '||*a=='\t'))a++;
+            while(b>a&&(b[-1]==' '||b[-1]=='\t'))b--;
+            if(b<=a){
+                for(int i=0;i<n;i++)psolve_free(v[i]);
+                psolve_free(v);
+                return -1;
+            }
+            if(n>=cap){cap*=2;v=(char**)psolve_realloc((void**)&v,(size_t)cap*sizeof(char*));}
+            v[n++]=psolve_strndup(a,(size_t)(b-a));
+            start=p+1;
+        }
+        if(at_end)break;
+    }
+    *parts=v;*nparts=n;
+    return 0;
+}
+
+/* Value range spanned by one set literal (`1..3`, `{1,3}`, `{}`).  Returns 0
+   and sets *empty when the literal has no members, -1 if it does not parse. */
+static int fz_set_literal_bounds(const char*txt,long*lo,long*hi,int*empty)
+{
+    int is_range=0,nvals=0; long rlo=0,rhi=0; long*vals=NULL;
+    if(fz_parse_int_set(txt,FZ_MAX_SET_ENUM,&is_range,&rlo,&rhi,&vals,&nvals)!=0)return -1;
+    *empty=0;
+    if(is_range){
+        if(rlo>rhi){*empty=1;*lo=0;*hi=0;}
+        else {*lo=rlo;*hi=rhi;}
+    } else if(nvals==0){*empty=1;*lo=0;*hi=0;}
+    else {
+        long mn=vals[0],mx=vals[0];
+        for(int i=1;i<nvals;i++){if(vals[i]<mn)mn=vals[i];if(vals[i]>mx)mx=vals[i];}
+        *lo=mn;*hi=mx;
+    }
+    if(vals)psolve_free(vals);
+    return 0;
+}
+
+/* Membership bits of one set literal over [lo,hi]; a member outside the
+   universe is a hard error (the caller then declines the declaration). */
+static int fz_set_literal_bits(const char*txt,long lo,long hi,unsigned char*bits)
+{
+    int is_range=0,nvals=0; long rlo=0,rhi=0; long*vals=NULL;
+    if(fz_parse_int_set(txt,FZ_MAX_SET_ENUM,&is_range,&rlo,&rhi,&vals,&nvals)!=0)return -1;
+    int rc=0;
+    if(is_range){
+        if(rlo>rhi){ rc=0; }
+        else if(rlo<lo||rhi>hi)rc=-1;
+        else for(long v=rlo;v<=rhi;v++)bits[v-lo]=1;
+    } else {
+        for(int i=0;i<nvals;i++){
+            long v=vals[i];
+            if(v<lo||v>hi){rc=-1;break;}
+            bits[v-lo]=1;
+        }
+    }
+    if(vals)psolve_free(vals);
+    return rc;
+}
+
+/* Finish a set-typed declaration starting at the token just after the `set`
+   keyword (which must be `of`).  d->is_array / index_lo / n are already set
+   by the caller for arrays.  Returns the token index past `;`, or -1 to
+   decline (the caller records has_set_decl). */
+static int fz_parse_set_decl(FZModel*m,Token*toks,int nt,const char*src,int ti,FZDecl*d,int is_var)
+{
+    if(ti>=nt||!is_kw(toks[ti].text,"of"))return -1;
+    ti++;
+    long lo=0,hi=0; unsigned char*bits=NULL; int universe=0;
+    if(ti<nt&&is_kw(toks[ti].text,"int")){
+        ti++;                                  /* universe inferred from the constant value */
+    } else {
+        if(fz_tok_universe(toks,nt,&ti,&lo,&hi,&bits)!=0)return -1;
+        universe=1;
+    }
+    if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,":")==0)ti++;
+    if(ti>=nt||toks[ti].kind!=TK_IDENT){psolve_free(bits);return -1;}
+    /* A 2-D array of sets would need a flattened membership layout and both
+       index sets in every set-element encoder; until that exists the
+       declaration is declined so fz_solve answers UNKNOWN (docs §10.5)
+       instead of allocating a 1-D column block for a 2-D declaration. */
+    if(d->is_array&&d->n2>0){psolve_free(bits);return -1;}
+    d->name=psolve_strdup(toks[ti].text);
+    ti++;
+    if(!d->is_array)d->n=1;
+    d->is_var=is_var;
+    char*rhs=NULL; int ok=1;
+    for(;;){
+        if(ti>=nt){ok=0;break;}
+        if(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"::")==0){
+            size_t as=toks[ti].end; int aj=ti+1; size_t ae=as;
+            while(aj<nt&&!(toks[aj].kind==TK_SYM&&(strcmp(toks[aj].text,";")==0||
+                  strcmp(toks[aj].text,"=")==0||strcmp(toks[aj].text,"::")==0))){ae=toks[aj].end;aj++;}
+            char*ann=psolve_strndup(src+as,ae-as);
+            if(strstr(ann,"output_var")||strstr(ann,"output_array"))d->is_output=1;
+            psolve_free(ann);
+            ti=aj;
+            continue;
+        }
+        if(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"=")==0){
+            if(rhs||ti+1>=nt){ok=0;break;}
+            size_t s=toks[ti+1].start; int j=ti+1; size_t e=toks[ti+1].end;
+            while(j<nt&&!(toks[j].kind==TK_SYM&&strcmp(toks[j].text,";")==0)){e=toks[j].end;j++;}
+            rhs=psolve_strndup(src+s,e-s);
+            ti=j;
+            continue;
+        }
+        if(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0){ti++;break;}
+        ok=0;break;
+    }
+    if(is_var&&rhs)ok=0;                        /* a set view is not modelled */
+    if(ok&&!universe){
+        long vlo=0,vhi=0; int any=0;
+        if(!rhs)ok=0;
+        else {
+            char**parts=NULL; int nparts=0;
+            if(d->is_array){
+                if(fz_split_list(rhs,&parts,&nparts)!=0||nparts!=d->n){if(parts){for(int i=0;i<nparts;i++)psolve_free(parts[i]);psolve_free(parts);}ok=0;}
+            } else {
+                parts=(char**)psolve_malloc(sizeof(char*));
+                parts[0]=psolve_strdup(rhs);
+                nparts=1;
+            }
+            for(int e=0;ok&&e<nparts;e++){
+                long a=0,b=0; int emp=0;
+                if(fz_set_literal_bounds(parts[e],&a,&b,&emp)!=0){ok=0;break;}
+                if(!emp){ if(!any){vlo=a;vhi=b;any=1;} else {if(a<vlo)vlo=a;if(b>vhi)vhi=b;} }
+            }
+            if(parts){for(int e=0;e<nparts;e++)psolve_free(parts[e]);psolve_free(parts);}
+            if(ok){lo=vlo;hi=vhi;}
+        }
+    }
+    if(ok&&d->n>0){
+        long vw=hi-lo+1;
+        if(vw<=0||vw>128||(long)d->n*vw>4096)ok=0;
+    }
+    if(!ok){psolve_free(rhs);psolve_free(bits);return -1;}
+    d->is_set=1; d->set_lo=lo; d->set_hi=hi; d->vw=(int)(hi-lo+1);
+    if(is_var){
+        d->is_var=1;
+        d->base_idx=m->nvars;
+        m->nvars+=d->n*d->vw;
+        d->setmask=bits;                        /* NULL or one byte per universe value */
+        psolve_free(rhs);
+        return ti;
+    }
+    d->pset=(unsigned char*)psolve_calloc((size_t)(d->n*d->vw),1);
+    if(rhs){
+        int bad=0;
+        if(!d->is_array){
+            bad=(fz_set_literal_bits(rhs,lo,hi,d->pset)!=0);
+        } else {
+            char**parts=NULL; int nparts=0;
+            if(fz_split_list(rhs,&parts,&nparts)!=0||nparts!=d->n)bad=1;
+            else for(int e=0;!bad&&e<nparts;e++)
+                bad=(fz_set_literal_bits(parts[e],lo,hi,d->pset+(size_t)e*d->vw)!=0);
+            if(parts){for(int e=0;e<nparts;e++)psolve_free(parts[e]);psolve_free(parts);}
+        }
+        psolve_free(rhs);
+        if(bad){psolve_free(bits);psolve_free(d->pset);d->pset=NULL;return -1;}
+    }
+    psolve_free(bits);
     return ti;
 }
 
@@ -496,14 +787,22 @@ int fz_read(const char*path,FZModel*m)
                 }
                 continue;
             }
-            /* Set-typed declarations have no representation in this bridge:
-               record the fact and skip the declaration.  fz_solve then answers
-               UNKNOWN -- previously the reader failed outright on
-               `var set of 1..4: S` and the CLI exited 1 with no verdict line
-               at all, which a MiniZinc driver cannot tell from a crash. */
+            /* Set-typed declarations (`set of 1..4: S`, `var set of 1..4: S`)
+               become one 0/1 membership column per universe value.  A shape
+               the reader cannot represent is recorded in has_set_decl and
+               answered UNKNOWN -- never guessed at, and never silently
+               rejected: the reader used to fail outright on
+               `var set of 1..4: S`, which the CLI reported as exit 1 with no
+               verdict line at all. */
             if(is_kw(kw,"set")||(is_kw(kw,"var")&&ti<nt&&is_kw(toks[ti].text,"set"))){
-                m->has_set_decl=1;
-                ti=fz_skip_decl_to_semicolon(toks,nt,ti);
+                int is_var_set=is_kw(kw,"var");
+                int q=is_var_set?ti:ti-1;         /* index of the `set` keyword */
+                FZDecl*d=add_decl(m); d->is_var=is_var_set;
+                int r=fz_parse_set_decl(m,toks,nt,src,q+1,d,is_var_set);
+                if(r<0){
+                    m->has_set_decl=1;
+                    ti=fz_skip_decl_to_semicolon(toks,nt,q+1);
+                } else ti=r;
                 continue;
             }
             if(is_kw(kw,"par")||is_kw(kw,"var")||is_kw(kw,"array")||
@@ -532,6 +831,18 @@ int fz_read(const char*path,FZModel*m)
                            ahi-alo+1<=2147483647L){
                             d->index_lo=(int)alo;
                             d->n=(int)(ahi-alo+1);
+                            ti=ai+3;              /* past `[ lo .. hi` */
+                        }
+                    }
+                    /* second dimension: array [int, int] of ... */
+                    if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,",")==0){
+                        int ai=ti+1; long alo,ahi;
+                        if(ai+2<nt && tok_int_value(m,&toks[ai],&alo)==0 &&
+                           toks[ai+1].kind==TK_SYM&&strcmp(toks[ai+1].text,"..")==0 &&
+                           tok_int_value(m,&toks[ai+2],&ahi)==0 && ahi>=alo &&
+                           ahi-alo+1<=2147483647L){
+                            d->index_lo2=(int)alo;
+                            d->n2=(int)(ahi-alo+1);
                         }
                     }
                     while(ti<nt&&!(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"]")==0))ti++;
@@ -541,9 +852,11 @@ int fz_read(const char*path,FZModel*m)
                 /* optional 'var' before the type (array ... of var int) */
                 if(ti<nt&&is_kw(toks[ti].text,"var")){ is_var=1; d->is_var=1; ti++; }
                 if(ti<nt&&is_kw(toks[ti].text,"set")){
-                    /* array [..] of set of .. : unsupported element type */
-                    m->has_set_decl=1;
-                    ti=fz_skip_decl_to_semicolon(toks,nt,ti);
+                    int r=fz_parse_set_decl(m,toks,nt,src,ti+1,d,is_var);
+                    if(r<0){
+                        m->has_set_decl=1;
+                        ti=fz_skip_decl_to_semicolon(toks,nt,ti+1);
+                    } else ti=r;
                     continue;
                 }
                 if(ti<nt&&toks[ti].kind==TK_IDENT){
@@ -665,8 +978,24 @@ int fz_read(const char*path,FZModel*m)
                         d->base_idx=contiguous&&first>=0?first:-1;
                         free_lins(arr,narr);
                     } else if(d->is_array){
-                        int nel=1;for(size_t p=0;p<strlen(rhs);p++)if(rhs[p]==',')nel++;
-                        d->n=nel;d->par=(double*)psolve_calloc((size_t)nel,sizeof(double));d->par_int=(int*)psolve_calloc((size_t)nel,sizeof(int));
+                        /* `array [int,int] of int: T = array2d(l1,u1,l2,u2,[..])`
+                           wires the same shape as the 2-D element predicate
+                           expects: the declared extents, or the literal's own
+                           when the declaration left them implicit. */
+                        long a1=0,c1=0,a2=0,c2=0;
+                        int is2d=(fz_array2d_dims(m,rhs,&a1,&c1,&a2,&c2)==0);
+                        int nel;
+                        if(is2d){
+                            if(d->n>0&&d->n2>0&&(d->n!=c1||d->n2!=c2)){psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;}
+                            d->index_lo=(int)a1;d->n=(int)c1;
+                            d->index_lo2=(int)a2;d->n2=(int)c2;
+                            nel=c1*c2;
+                        } else {
+                            nel=1;for(size_t p=0;p<strlen(rhs);p++)if(rhs[p]==',')nel++;
+                            if(d->n2>0&&d->n>0&&d->n2*d->n>0)nel=d->n*d->n2;
+                            d->n=nel;d->n2=0;
+                        }
+                        d->par=(double*)psolve_calloc((size_t)nel,sizeof(double));d->par_int=(int*)psolve_calloc((size_t)nel,sizeof(int));
                         Lin*arr;int narr;
                         if(parse_array(m,rhs,&arr,&narr)==0&&narr==nel){for(int q=0;q<nel;q++){d->par[q]=arr[q].constant;d->par_int[q]=(int)llround(arr[q].constant);}free_lins(arr,narr);}
                     } else if(is_var){
@@ -2268,9 +2597,174 @@ static int fz_encode_cumulative_gen(Builder*b,int n,Lin*o,Lin*s,Lin*d,Lin*r,cons
 }
 
 /* dispatch: 0 handled, 1 unhandled, -1 malformed */
+/* Two-dimensional index set of an element argument: either an explicit
+   `array2d(l1,u1,l2,u2,[...])` literal or a declared 2-D array name.  Fills
+   the lower bounds and extents; returns -1 when the shape is not 2-D. */
+static int fz_array2d_dims(FZModel*m,const char*txt,long*l1,long*n1,long*l2,long*n2)
+{
+    while(*txt==' '||*txt=='\t')txt++;
+    if(strncmp(txt,"array2d(",8)==0){
+        const char*p=txt+8;
+        long v[4]; int k=0;
+        while(k<4){
+            char*e; long x=strtol(p,&e,10);
+            if(e==p)return -1;
+            v[k++]=x; p=e;
+            while(*p==' '||*p=='\t')p++;
+            if(k<4){
+                if(*p==',')p++;
+                else return -1;
+            }
+        }
+        if(v[1]<v[0]||v[3]<v[2])return -1;
+        *l1=v[0];*n1=v[1]-v[0]+1;*l2=v[2];*n2=v[3]-v[2]+1;
+        return 0;
+    }
+    size_t len=strlen(txt);
+    while(len&&(txt[len-1]==' '||txt[len-1]=='\t'))len--;
+    char*nm=psolve_strndup(txt,len);
+    int is_name=len>0;
+    for(size_t i=0;i<len;i++){unsigned char ch=(unsigned char)nm[i];if(!(isalnum(ch)||ch=='_')){is_name=0;break;}}
+    FZDecl*d=is_name?find_decl_scalar(m,nm):NULL;
+    psolve_free(nm);
+    if(!d||!d->is_array||d->n2<=0)return -1;
+    *l1=d->index_lo;*n1=d->n;*l2=d->index_lo2;*n2=d->n2;
+    return 0;
+}
+
+/* array_var_{int,bool,float}_element2d_nonshifted(idx1, idx2, xs, v):
+   v = xs[idx1, idx2] with the array's own two index sets (both 1-based
+   "nonshifted" here means exactly that: the indices carry the declared bases).
+   One selector per cell: sum z = 1, idx1 = sum (l1+i)*z, idx2 = sum (l2+j)*z,
+   v = sum z*xs[row-major], with the cell products linearized when the entries
+   are not constants. */
+static int fz_element2d_nonshifted(FZModel*m,Builder*b,FZConstr*c)
+{
+    if(c->nargs<4)return -1;
+    Lin i1,i2,vl;
+    if(parse_lin(m,c->args[0],&i1)!=0)return -1;
+    if(parse_lin(m,c->args[1],&i2)!=0){lin_free(&i1);return -1;}
+    Lin*arr;int narr;
+    if(parse_array(m,c->args[2],&arr,&narr)!=0){lin_free(&i1);lin_free(&i2);return -1;}
+    long l1=0,n1=0,l2=0,n2=0;
+    if(fz_array2d_dims(m,c->args[2],&l1,&n1,&l2,&n2)!=0){
+        lin_free(&i1);lin_free(&i2);free_lins(arr,narr);
+        return 1;
+    }
+    if(parse_lin(m,c->args[3],&vl)!=0){lin_free(&i1);lin_free(&i2);free_lins(arr,narr);return -1;}
+    if(n1*n2!=narr||narr<=0||narr>512){
+        lin_free(&i1);lin_free(&i2);lin_free(&vl);free_lins(arr,narr);
+        return 1;
+    }
+    int K=narr;
+    int *z=(int*)psolve_malloc((size_t)K*sizeof(int));
+    Lin one;memset(&one,0,sizeof(one));
+    Lin e1;memset(&e1,0,sizeof(e1));
+    Lin e2;memset(&e2,0,sizeof(e2));
+    for(int k=0;k<K;k++){
+        z[k]=b_newvar(b,0.0,1.0);
+        long r=k/n2, cidx=k%n2;
+        lin_term(&one,z[k],1.0);
+        lin_term(&e1,z[k],-(double)(l1+r));
+        lin_term(&e2,z[k],-(double)(l2+cidx));
+    }
+    one.constant=-1.0;b_put(b,'=',0.0,&one);lin_free(&one);
+    lin_into(&e1,&i1,1.0);b_put(b,'=',0.0,&e1);lin_free(&e1);
+    lin_into(&e2,&i2,1.0);b_put(b,'=',0.0,&e2);lin_free(&e2);
+    int all_const=1;
+    for(int k=0;k<K;k++)if(arr[k].n!=0){all_const=0;break;}
+    if(all_const){
+        Lin ve;memset(&ve,0,sizeof(ve));lin_into(&ve,&vl,1.0);
+        for(int k=0;k<K;k++)lin_term(&ve,z[k],-arr[k].constant);
+        b_put(b,'=',0.0,&ve);lin_free(&ve);
+    } else {
+        for(int k=0;k<K;k++){
+            Lin diff;memset(&diff,0,sizeof(diff));lin_into(&diff,&vl,1.0);lin_into(&diff,&arr[k],-1.0);
+            double dlo,dhi;
+            if(lin_bounds(b,&diff,&dlo,&dhi)!=0||!isfinite(dlo)||!isfinite(dhi)){
+                lin_free(&diff);psolve_free(z);
+                lin_free(&i1);lin_free(&i2);lin_free(&vl);free_lins(arr,narr);
+                return 1;
+            }
+            double M=fmax(fabs(dlo),fabs(dhi));
+            Lin d1;memset(&d1,0,sizeof(d1));lin_into(&d1,&diff,1.0);lin_term(&d1,z[k],M);
+            b_put(b,'<',M,&d1);lin_free(&d1);
+            Lin d2;memset(&d2,0,sizeof(d2));lin_into(&d2,&diff,1.0);lin_term(&d2,z[k],-M);
+            b_put(b,'>',-M,&d2);lin_free(&d2);
+            lin_free(&diff);
+        }
+    }
+    psolve_free(z);
+    lin_free(&i1);lin_free(&i2);lin_free(&vl);free_lins(arr,narr);
+    return 0;
+}
+
+#include "fz_set.inc"
+
 static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
 {
     const char*p=c->pred; Lin l1,l2,l3;
+    /* Set predicates first: they are the only consumers of the membership
+       columns, and a const char*p dispatch chain this long is easier to
+       keep honest when each family has its own entry point. */
+    { int sr=fz_set_try(m,b,c); if(sr>=0) return sr; }
+    /* 2-D element with the array's own index sets (both dimensions); the 1-D
+       branch below assumes a 1-based first index and cannot express it. */
+    if(strcmp(p,"array_var_int_element2d_nonshifted")==0||
+       strcmp(p,"array_var_bool_element2d_nonshifted")==0||
+       strcmp(p,"array_var_float_element2d_nonshifted")==0)
+        return fz_element2d_nonshifted(m,b,c);
+    /* float_dom(x, [lo1,hi1, lo2,hi2, ...]): membership in a finite union of
+       closed intervals.  A union of closed sets is closed, so this is exact:
+       one selector per interval with a bound-derived big-M (no epsilon, no
+       silently relaxed strict row).  A constant x is checked directly. */
+    if(strcmp(p,"float_dom")==0){
+        if(c->nargs<2)return -1;
+        Lin x; if(parse_lin(m,c->args[0],&x)!=0)return -1;
+        Lin*as;int nas;
+        if(parse_array(m,c->args[1],&as,&nas)!=0){lin_free(&x);return -1;}
+        int ok=(nas>=2&&nas%2==0&&nas<=64);
+        for(int i=0;ok&&i<nas;i++)if(as[i].n!=0)ok=0;
+        if(!ok){lin_free(&x);free_lins(as,nas);return 1;}
+        int K=nas/2;
+        if(x.n==0){
+            int inside=0;
+            for(int k=0;k<K;k++)if(x.constant>=as[2*k].constant&&x.constant<=as[2*k+1].constant)inside=1;
+            Lin bad;memset(&bad,0,sizeof(bad));
+            if(!inside)bad.constant=-1.0;    /* infeasible but finite: 0 <= -1 */
+            b_put(b,'<',0.0,&bad);lin_free(&bad);
+            lin_free(&x);free_lins(as,nas);return 0;
+        }
+        Lin xs;memset(&xs,0,sizeof(xs));lin_into(&xs,&x,1.0);
+        double xlo,xhi;
+        if(lin_bounds(b,&xs,&xlo,&xhi)!=0||!isfinite(xlo)||!isfinite(xhi)){
+            lin_free(&xs);lin_free(&x);free_lins(as,nas);return 1;
+        }
+        double minlo=as[0].constant,maxhi=as[1].constant;
+        for(int k=0;k<K;k++){
+            if(as[2*k].constant<minlo)minlo=as[2*k].constant;
+            if(as[2*k+1].constant>maxhi)maxhi=as[2*k+1].constant;
+        }
+        if(K==1){
+            b_put(b,'>',as[0].constant,&xs);
+            b_put(b,'<',as[1].constant,&xs);
+            lin_free(&xs);lin_free(&x);free_lins(as,nas);return 0;
+        }
+        double M=(xhi-xlo)+(maxhi-minlo)+1.0;
+        if(xlo<minlo)M=xhi-xlo+1.0>M?M:xhi-xlo+1.0;
+        int*z=(int*)psolve_malloc((size_t)K*sizeof(int));
+        Lin one;memset(&one,0,sizeof(one));
+        for(int k=0;k<K;k++){z[k]=b_newvar(b,0.0,1.0);lin_term(&one,z[k],1.0);}
+        one.constant=-1.0;b_put(b,'=',0.0,&one);lin_free(&one);
+        for(int k=0;k<K;k++){
+            Lin r1;memset(&r1,0,sizeof(r1));lin_into(&r1,&xs,1.0);lin_term(&r1,z[k],-M);
+            b_put(b,'>',as[2*k].constant-M,&r1);lin_free(&r1);
+            Lin r2;memset(&r2,0,sizeof(r2));lin_into(&r2,&xs,1.0);lin_term(&r2,z[k],M);
+            b_put(b,'<',as[2*k+1].constant+M,&r2);lin_free(&r2);
+        }
+        psolve_free(z);lin_free(&xs);lin_free(&x);free_lins(as,nas);
+        return 0;
+    }
     if(strcmp(p,"int_lin_eq")==0||strcmp(p,"int_lin_le")==0||strcmp(p,"int_lin_lt")==0||
        strcmp(p,"int_lin_ge")==0||strcmp(p,"int_lin_gt")==0||
        strcmp(p,"bool_lin_eq")==0||strcmp(p,"bool_lin_le")==0||strcmp(p,"bool_lin_lt")==0||
@@ -5488,9 +5982,45 @@ static int fz_decl_val_at(const FZDecl*d,const double*x,int nvars,int e,double*o
     return -1;
 }
 
+/* Print one set value: {1,3}.  A membership column at or above 0.5 means the
+   value belongs to the set; the solver's integrality proof makes every column
+   exactly 0 or 1. */
+static void fz_print_set(const FZDecl*d,const double*x,int nvars,int e)
+{
+    printf("{");
+    int first=1;
+    for(int v=0;v<d->vw;v++){
+        int on=0;
+        if(d->is_var){
+            int vi=d->base_idx+e*d->vw+v;
+            if(vi>=0&&vi<nvars)on=(x[vi]>=0.5);
+        } else if(d->pset){
+            on=d->pset[(size_t)e*d->vw+v]?1:0;
+        }
+        if(!on)continue;
+        if(!first)printf(", ");
+        printf("%lld",(long long)(d->set_lo+v));
+        first=0;
+    }
+    printf("}");
+}
+
 static void fz_print_one_solution(const FZModel*m,const double*x,int nvars)
 {
     for(int d=0;d<m->ndecl;d++){FZDecl*decl=&m->decls[d];if(!decl->is_output)continue;
+        if(decl->is_set){
+            if(decl->is_array){
+                int hi=decl->index_lo+decl->n-1;
+                printf("%s = array1d(%d..%d, [",decl->name,decl->index_lo,hi);
+                for(int e=0;e<decl->n;e++){if(e)printf(", ");fz_print_set(decl,x,nvars,e);}
+                printf("]);\n");
+            } else {
+                printf("%s = ",decl->name);
+                fz_print_set(decl,x,nvars,0);
+                printf(";\n");
+            }
+            continue;
+        }
         double first;
         if(fz_decl_val_at(decl,x,nvars,0,&first)!=0)continue;
         if(decl->is_array){
@@ -5544,6 +6074,19 @@ static int fz_seen_output(FZSolveCtx *ctx,const double *x)
     size_t q=0;
     for(int d=0;d<ctx->m->ndecl;d++){
         FZDecl *decl=&ctx->m->decls[d];if(!decl->is_output)continue;
+        if(decl->is_set){
+            /* one key word per membership bit: two sets with the same
+               memberships are the same value, whatever their columns */
+            for(int e=0;e<decl->n;e++)for(int v=0;v<decl->vw;v++){
+                int64_t bit=0;
+                if(decl->is_var){
+                    int vi=decl->base_idx+e*decl->vw+v;
+                    bit=(vi>=0&&vi<ctx->sol->nvars&&x[vi]>=0.5)?1:0;
+                } else if(decl->pset)bit=decl->pset[(size_t)e*decl->vw+v]?1:0;
+                memcpy(&ctx->scratch[q++],&bit,sizeof(int64_t));
+            }
+            continue;
+        }
         for(int e=0;e<decl->n;e++){
             double v=0.0;(void)fz_decl_val_at(decl,x,ctx->sol->nvars,e,&v);
             uint64_t w;
@@ -5644,6 +6187,21 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     for(int d=0;d<m->ndecl;d++){FZDecl*decl=&m->decls[d];
         if(!decl->is_var||decl->base_idx<0)continue;
         if(decl->is_alias)continue;   /* alias elements get bounds from their own decls */
+        if(decl->is_set){             /* one 0/1 membership column per universe value */
+            int nb=decl->n*decl->vw;
+            for(int k=0;k<nb&&decl->base_idx+k<base_nv;k++){
+                int vi=decl->base_idx+k;
+                b.isint[vi]=1;b.lo[vi]=0.0;b.hi[vi]=1.0;b.haslo[vi]=1;b.hashi[vi]=1;
+            }
+            if(decl->setmask){
+                for(int e=0;e<decl->n;e++)for(int v=0;v<decl->vw;v++){
+                    if(decl->setmask[v])continue;
+                    int vi=decl->base_idx+e*decl->vw+v;
+                    if(vi<base_nv){b.lo[vi]=0.0;b.hi[vi]=0.0;}
+                }
+            }
+            continue;
+        }
         for(int e=0;e<decl->n;e++){int vi=decl->base_idx+e;
             b.isint[vi]=(decl->kind!=FZ_K_FLOAT);
             /* bool variables are implicitly 0..1 in FlatZinc */
@@ -5739,7 +6297,12 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     int any_int=0;
     for(int d=0;d<m->ndecl;d++){FZDecl*decl=&m->decls[d];if(!decl->is_var||decl->base_idx<0||decl->is_alias)continue;
         int integer = (decl->kind!=FZ_K_FLOAT);   /* int and bool are integer */
-        for(int e=0;e<decl->n;e++){int vi=decl->base_idx+e;if(vi>=0&&vi<ntot&&integer){isint[vi]=1;any_int=1;}}}
+        /* A set declaration owns n*vw membership columns, not n.  Leaving the
+           second and later columns continuous made the all-solutions lane
+           branch on the first column only, so every other set value was never
+           enumerated (a 3-value universe reported 2 of its 8 set values). */
+        int ncol = decl->is_set ? decl->n*decl->vw : decl->n;
+        for(int e=0;e<ncol;e++){int vi=decl->base_idx+e;if(vi>=0&&vi<ntot&&integer){isint[vi]=1;any_int=1;}}}
     /* introduced (auxiliary) variables for big-M encodings (e.g. the binary
        flag in int_abs) are integer; set them so the MIP keeps them integral. */
     for(int vi=nv;vi<ntot;vi++){if(b.isint&&b.isint[vi]){isint[vi]=1;any_int=1;}}
@@ -5749,8 +6312,10 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     ctx.dedupe_outputs=(sol->all_solutions&&m->solve_kind==0);
     if(ctx.dedupe_outputs){
         for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
-            if((size_t)m->decls[d].n>SIZE_MAX-ctx.key_len)psolve_fail(PSOLVE_ERR_OOM);
-            ctx.key_len+=(size_t)m->decls[d].n;
+            size_t per=(size_t)m->decls[d].n;
+            if(m->decls[d].is_set)per*=(size_t)(m->decls[d].vw>0?m->decls[d].vw:1);
+            if(per>SIZE_MAX-ctx.key_len)psolve_fail(PSOLVE_ERR_OOM);
+            ctx.key_len+=per;
         }
         if(ctx.key_len>SIZE_MAX/sizeof(uint64_t))psolve_fail(PSOLVE_ERR_OOM);
         ctx.scratch=(uint64_t*)psolve_calloc(ctx.key_len?ctx.key_len:1,sizeof(uint64_t));
