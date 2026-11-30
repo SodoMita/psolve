@@ -1519,6 +1519,22 @@ def test_solve_annotations() -> None:
     out = run_model("var 1..5: x :: output_var;\nsolve minimize 5;\n")
     require("==========" in out and "objective=5" in out,
             f"constant objective lost: {out}")
+    # -a under an objective: one optimum, and it says so (MiniZinc's -a wants
+    # every optimum; we under-report, so the notice must be there)
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write("array [1..4] of var 1..4: q :: output_array([1..4]);\n"
+                "constraint all_different_int(q);\n"
+                "solve maximize q[1] + q[2];\n")
+        path = pathlib.Path(f.name)
+    try:
+        result = subprocess.run([str(SOLVER), "-a", str(path)], text=True,
+                                capture_output=True, timeout=10)
+    finally:
+        path.unlink(missing_ok=True)
+    require(result.stdout.count("----------") == 1,
+            f"-a under an objective changed: {result.stdout}")
+    require("one optimal solution" in result.stderr,
+            f"-a under an objective is silent about it: {result.stderr!r}")
     # ... and the ignored strategy is reported rather than swallowed
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
         f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"

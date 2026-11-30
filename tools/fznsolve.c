@@ -148,6 +148,12 @@ int main(int argc,char**argv)
         printf("%%%%mzn-stat: solveTime=%.6f\n", secs);   /* microsecond resolution */
         printf("%%%%mzn-stat-end\n");
     }
+    /* MiniZinc's -a contract is "all solutions", and for an optimization model
+       that means every optimal solution.  Today -a under an objective reports
+       the optimum once (the last improving node), which under-reports rather
+       than misreports, so say so instead of leaving the driver to infer it. */
+    if (opt.all_solutions && m.solve_kind != 0 && sol.num_solutions > 0)
+        fprintf(stderr, "fznsolve: -a under an objective prints one optimal solution (all optima are not enumerated)\n");
     /* status 4 is "a search limit truncated the search", and it prints as
        =====UNKNOWN===== like every other honest decline.  Say WHICH limit: the
        MIP lane's default node cap (200000) is otherwise invisible, so a large

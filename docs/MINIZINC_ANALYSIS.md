@@ -1131,6 +1131,30 @@ negation (`-x`), coefficient products (`2*x + 1`) and array elements
 (`maximize q[1]`) all still solve, and are pinned next to the three declines in
 `test_solve_annotations`.
 
+### 11.10 `-a` under an objective reports one optimum, and says so
+
+MiniZinc's `-a` means "all solutions"; for an optimization model the driver
+expects *every optimal solution*.  Only satisfaction models reach the CP
+enumeration lane (`fzn.c`, `all_solutions && solve_kind == 0`), so an
+optimization model goes through the MIP lane and `-a` prints the last improving
+node -- i.e. one optimal solution:
+
+```
+$ fznsolve -a all_different(q) maximize q[1]+q[2]   # over 1..4
+q = array1d(1..4, [3, 4, 2, 1]);   # the other three optima are not printed
+```
+
+This *under*-reports rather than misreports (the printed point is optimal), so it
+is a completeness gap, not a soundness one.  It is now announced on stderr when
+it happens --
+
+```
+fznsolve: -a under an objective prints one optimal solution (all optima are not enumerated)
+```
+
+-- and filed in ROADMAP_AMBITIOUS §11.5 with the two-phase fix (prove z\*,
+then re-solve with `objective == z*` in the enumeration lane).
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
