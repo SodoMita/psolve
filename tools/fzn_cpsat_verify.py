@@ -33,7 +33,9 @@ Verdict contract:
   - SAT solution sets must match both oracles exactly (verified)
 
 Usage: fzn_cpsat_verify.py [N] [seed]     (N random instances per family)
-Env: FZNSOLVE, FZN_CP_SAT overridable.
+Env: FZNSOLVE, FZN_CP_SAT overridable.  `FZN_CP_SAT=ref` runs the in-process
+reference oracle (tools/fzn_cpsat_ref.py, needs `ortools`) instead of the
+MiniZinc bundle's binary, so the gate can run where the bundle is absent.
 """
 import itertools
 import os
@@ -45,6 +47,13 @@ import tempfile
 
 FZ = os.environ.get("FZNSOLVE", "./fznsolve")
 FZN_CP_SAT = os.environ.get("FZN_CP_SAT", "/home/user/mz/bin/fzn-cp-sat")
+# "ref": use tools/fzn_cpsat_ref.py with this interpreter.  Before this the
+# gate was SKIPPED on every machine without the MiniZinc bundle -- which is why
+# the families it covers (regular, cumulative, circuit, ...) had no differential
+# coverage at all, and three solver bugs lived in them.
+REF_ORACLE = (FZN_CP_SAT == "ref")
+REF_ORACLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "fzn_cpsat_ref.py")
 
 PRED_DECLS = """
 predicate ortools_circuit(array [int] of var int: x, int: base);
@@ -85,12 +94,16 @@ def run(cmd, timeout=90):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def run_fzn_text(text, solver, *options, timeout=90):
+def run_fzn_text(text, solver, *options, timeout=90, prefix=None):
     fd, path = tempfile.mkstemp(suffix=".fzn")
     try:
         os.write(fd, text.encode())
         os.close(fd)
-        p = run([solver, *options, path], timeout)
+        cmd = [solver, *(prefix or []), *options, path]
+        p = run(cmd, timeout)
+        # an oracle that reports UNSUPPORTED is a broken oracle for this gate
+        if p.returncode not in (0,):
+            sys.stderr.write(f"oracle exit {p.returncode}: {p.stderr.strip()[:400]}\n")
         return p.stdout
     finally:
         try:
@@ -105,6 +118,9 @@ def run_fzn(text, *options, timeout=90):
 
 
 def run_oracle(text, *options, timeout=90):
+    if REF_ORACLE:
+        return run_fzn_text(text, sys.executable, *options, timeout=timeout,
+                            prefix=[REF_ORACLE_PATH])
     return run_fzn_text(text, FZN_CP_SAT, *options, timeout=timeout)
 
 
@@ -210,20 +226,31 @@ def gen_circuit(rng, sub=False):
         if pin and x[pin[0] - 1] != pin[1]:
             return False
         if sub:
+            # subcircuit: every node is either its own successor or on exactly
+            # one circuit, and the values of the non-fixed nodes are a bijection
+            # of that set (so several DISJOINT circuits are allowed -- walking
+            # a single cycle from the first successor wrongly rejected, e.g.
+            # 1->4->1 with 2->3->2 on four nodes).
             nxt = [v for i, v in enumerate(x) if v != base + i]
             if len(nxt) != len(set(nxt)):
                 return False
-            if not nxt:
-                return True
-            seen = set()
-            cur = nxt[0]
-            while cur not in seen:
-                seen.add(cur)
-                i = cur - base
-                cur = x[i]
-                if cur == base + i:
+            used = set()
+            for start in nxt:
+                if start in used:             # already on a checked circuit
+                    continue
+                cur, loop = start, set()
+                while True:
+                    loop.add(cur)
+                    i = cur - base
+                    if x[i] == base + i:      # ran into a fixed point
+                        return False
+                    cur = x[i]
+                    if cur in loop:
+                        break
+                if cur != start:              # merged into another circuit
                     return False
-            return len(seen) == len(nxt)
+                used |= loop
+            return used == set(nxt)
         if sorted(x) != list(range(base, base + n)):
             return False
         seen = set()

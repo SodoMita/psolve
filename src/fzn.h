@@ -105,6 +105,11 @@ typedef struct {
        integer: the constraint semantics that mention it are simply not
        expressible here. */
     int  has_set_decl;
+    /* An integer literal beyond 2^53 (or beyond int64) was read: the reader
+       stores every number in a double, so that literal was already rounded and
+       no lane can answer for the model as written.  fz_solve reports UNKNOWN
+       rather than a verdict about a nearby model. */
+    int  inexact_int;
     /* solve item */
     int  solve_kind;   /* 0 satisfy, 1 minimize, 2 maximize */
     FZLin objective;   /* for minimize/maximize */

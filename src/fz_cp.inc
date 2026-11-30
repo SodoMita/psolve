@@ -125,7 +125,9 @@ static int cp_intersect(CP*cp,int v,int64_t nlo,int64_t nhi){
         __int128 sz=(__int128)cp->hi[v]-cp->lo[v]+1;
         if(sz>=1 && sz<=CP_MAXVALS){
             int64_t *tmp=(int64_t*)psolve_malloc((size_t)sz*sizeof(int64_t));
-            int w=0; for(int64_t q=cp->lo[v];q<=cp->hi[v];q++) tmp[w++]=q;
+            /* fill by index: the increment of a `q<=hi` loop would overflow
+               when hi==INT64_MAX (UB, and an endless loop in practice) */
+            int w=0; { int64_t q=cp->lo[v]; for(;w<(int)sz;w++){ tmp[w]=q; q++; } }
             cp->vals[v]=tmp; cp->cap[v]=(int)sz; cp->bounded[v]=1; cp->nvals[v]=w; cp->mutations++;
         }
         return 0;
@@ -134,8 +136,15 @@ static int cp_intersect(CP*cp,int v,int64_t nlo,int64_t nhi){
 
 static int cp_remove_val(CP*cp,int v,int64_t val){
     if(!cp->bounded[v]){
-        if(val==cp->lo[v]){ cp->lo[v]++; if(cp->lo[v]>cp->hi[v]){ cp->hi[v]=cp->lo[v]-1; return 1;} return 0; }
-        if(val==cp->hi[v]){ cp->hi[v]--; if(cp->lo[v]>cp->hi[v]){ cp->lo[v]=cp->hi[v]+1; return 1;} return 0; }
+        /* A domain whose single value is INT64_MAX (or MIN) cannot step its
+           bound inward -- that increment is UB.  Remove it into the same empty
+           marker cp_intersect uses for an unbounded variable. */
+        if(val==cp->lo[v]){
+            if(cp->lo[v]==INT64_MAX){ cp->lo[v]=1; cp->hi[v]=0; cp->mutations++; return 1; }
+            cp->lo[v]++; if(cp->lo[v]>cp->hi[v]){ cp->hi[v]=cp->lo[v]-1; return 1;} return 0; }
+        if(val==cp->hi[v]){
+            if(cp->hi[v]==INT64_MIN){ cp->lo[v]=1; cp->hi[v]=0; cp->mutations++; return 1; }
+            cp->hi[v]--; if(cp->lo[v]>cp->hi[v]){ cp->lo[v]=cp->hi[v]+1; return 1;} return 0; }
         return 0;
     }
     int lo=0,hi=cp->nvals[v]-1;
@@ -286,6 +295,19 @@ static int cp_term_value(const CP*cp,const CPT*t,int64_t*out){
    ceild(a,b) = -floord(-a,b). */
 static __int128 floord(__int128 a,__int128 b){ if(b==0) return a; __int128 q=a/b, r=a-q*b; if(r!=0 && ((a<0)!=(b<0))) q-=1; return q; }
 static __int128 ceild(__int128 a,__int128 b){ if(b==0) return a; return -floord(-a,b); }
+/* Narrow a 128-bit bound to int64 by SATURATION.  An unrepresentable bound
+   prunes nothing, so clamping is exact for filtering -- while the plain cast
+   it replaces was undefined behaviour: a wrapped value could look like a tight
+   bound and cut real solutions away, or make an interval empty and report a
+   false inconsistency.  Reachable from ordinary models: an unbounded
+   `var int` is stored as [INT64_MIN,INT64_MAX], so `rhs - rmax` overflows
+   128 bits' worth of headroom only barely, and rhs-1/rhs+1 below overflow at
+   the extremes outright. */
+static int64_t cp_sat128(__int128 v){
+    if(v>(__int128)INT64_MAX) return INT64_MAX;
+    if(v<(__int128)INT64_MIN) return INT64_MIN;
+    return (int64_t)v;
+}
 
 /* ------------------------------------------------------------------ */
 /* Linear constraint propagation.                                      */
@@ -298,11 +320,11 @@ static int cp_prop_lin(CP*cp,int n,int*lvars,long long*lcoef,long long rhs,int r
     for(int i=0;i<n;i++){ int v=lvars[i]; long long a=lcoef[i]; if(cp_fixed(cp,v)) fixed_sum+=(__int128)a*cp->vals[v][0]; else if(a!=0){ nfree++; lastfree=i; } }
     if(rel==5){ /* ne */
         if(nfree==0){ if(fixed_sum==rhs) return 1; return 0; }
-        if(nfree==1){ int v=lvars[lastfree]; long long a=lcoef[lastfree]; if(a!=0){ __int128 need=(__int128)rhs-fixed_sum; if(need%a==0 && cp_remove_val(cp,v,(int64_t)(need/a))) return 1; } }
+        if(nfree==1){ int v=lvars[lastfree]; long long a=lcoef[lastfree]; if(a!=0){ __int128 need=(__int128)rhs-fixed_sum; if(need%a==0 && cp_remove_val(cp,v,cp_sat128(need/a))) return 1; } }
         if(n==2 && lcoef[0]!=0 && lcoef[1]!=0){
             int v0=lvars[0],v1=lvars[1];
-            if(cp_fixed(cp,v0)){ __int128 num=(__int128)rhs - (__int128)lcoef[0]*cp->vals[v0][0]; if(num%lcoef[1]==0 && cp_remove_val(cp,v1,(int64_t)(num/lcoef[1]))) return 1; }
-            else if(cp_fixed(cp,v1)){ __int128 num=(__int128)rhs - (__int128)lcoef[1]*cp->vals[v1][0]; if(num%lcoef[0]==0 && cp_remove_val(cp,v0,(int64_t)(num/lcoef[0]))) return 1; }
+            if(cp_fixed(cp,v0)){ __int128 num=(__int128)rhs - (__int128)lcoef[0]*cp->vals[v0][0]; if(num%lcoef[1]==0 && cp_remove_val(cp,v1,cp_sat128(num/lcoef[1]))) return 1; }
+            else if(cp_fixed(cp,v1)){ __int128 num=(__int128)rhs - (__int128)lcoef[1]*cp->vals[v1][0]; if(num%lcoef[0]==0 && cp_remove_val(cp,v0,cp_sat128(num/lcoef[0]))) return 1; }
         }
         return 0;
     }
@@ -318,14 +340,14 @@ static int cp_prop_lin(CP*cp,int n,int*lvars,long long*lcoef,long long rhs,int r
             __int128 mn=cp_dmin(cp,u),mx=cp_dmax(cp,u);
             if(c>0){ rmin+=(__int128)c*mn; rmax+=(__int128)c*mx; } else { rmin+=(__int128)c*mx; rmax+=(__int128)c*mn; } }
         if(rel==0){ __int128 tlo,thi; if(a>0){ tlo=(__int128)rhs-rmax; thi=(__int128)rhs-rmin; } else { tlo=(__int128)rhs-rmin; thi=(__int128)rhs-rmax; }
-            int64_t nlo=(int64_t)ceild(tlo,a), nhi=(int64_t)floord(thi,a);
+            int64_t nlo=cp_sat128(ceild(tlo,a)), nhi=cp_sat128(floord(thi,a));
             if(cp_intersect(cp,v,nlo,nhi)) return 1;
-        } else if(rel==1||rel==3){ long long b=(rel==1)?rhs:(rhs-1);
-            if(a>0){ int64_t nhi=(int64_t)floord((__int128)b-rmin,a); if(cp_intersect(cp,v,cp_dmin(cp,v),nhi)) return 1; }
-            else { int64_t nlo=(int64_t)ceild((__int128)b-rmin,a); if(cp_intersect(cp,v,nlo,cp_dmax(cp,v))) return 1; }
-        } else { long long b=(rel==2)?rhs:(rhs+1);
-            if(a>0){ int64_t nlo=(int64_t)ceild((__int128)b-rmax,a); if(cp_intersect(cp,v,nlo,cp_dmax(cp,v))) return 1; }
-            else { int64_t nhi=(int64_t)floord((__int128)b-rmax,a); if(cp_intersect(cp,v,cp_dmin(cp,v),nhi)) return 1; }
+        } else if(rel==1||rel==3){ __int128 b=(rel==1)?(__int128)rhs:((__int128)rhs-1);
+            if(a>0){ int64_t nhi=cp_sat128(floord(b-rmin,a)); if(cp_intersect(cp,v,cp_dmin(cp,v),nhi)) return 1; }
+            else { int64_t nlo=cp_sat128(ceild(b-rmin,a)); if(cp_intersect(cp,v,nlo,cp_dmax(cp,v))) return 1; }
+        } else { __int128 b=(rel==2)?(__int128)rhs:((__int128)rhs+1);
+            if(a>0){ int64_t nlo=cp_sat128(ceild(b-rmax,a)); if(cp_intersect(cp,v,nlo,cp_dmax(cp,v))) return 1; }
+            else { int64_t nhi=cp_sat128(floord(b-rmax,a)); if(cp_intersect(cp,v,cp_dmin(cp,v),nhi)) return 1; }
         }
     }
     return 0;
@@ -579,11 +601,12 @@ static int cp_prop_times(CP*cp,CPT*a,CPT*b,CPT*c){
                 { int svr=cp_set_vals(cp,b->v,nvals,nn); psolve_free(nvals); if(svr<0) return -1; if(svr) return 1; /* restrict emptied the domain */ }
             } else if(bV){
                 int64_t clo=cp_dmin(cp,c->v),chi=cp_dmax(cp,c->v);
-                int64_t blo=(int64_t)ceild(clo,av), bhi=(int64_t)floord(chi,av);
+                int64_t blo=cp_sat128(ceild(clo,av)), bhi=cp_sat128(floord(chi,av));
                 if(cp_intersect(cp,b->v,blo,bhi)) return 1;
             }
             int64_t blo2=cp_dmin(cp,b->v),bhi2=cp_dmax(cp,b->v);
-            int64_t clo2=(int64_t)(av>=0?av*blo2:av*bhi2), chi2=(int64_t)(av>=0?av*bhi2:av*blo2);
+            int64_t clo2=cp_sat128((__int128)av*((__int128)(av>=0?blo2:bhi2))),
+                    chi2=cp_sat128((__int128)av*((__int128)(av>=0?bhi2:blo2)));
             if(cp_intersect(cp,c->v,clo2,chi2)) return 1;
             return 0;
         } else { /* c fixed */
@@ -1422,7 +1445,13 @@ static int cp_prop_cum_tt(CP*cp,CPCR*r){
         if(S[i].isc){ est[i]=lst[i]=S[i].c; }
         else { est[i]=cp_dmin(cp,S[i].v); lst[i]=cp_dmax(cp,S[i].v); }
         ok[i]=(dur[i]>=0&&use[i]>=0)?1:0;
-        if(ok[i]&&use[i]>cap) { psolve_free(est);psolve_free(lst);psolve_free(dur);psolve_free(use);psolve_free(ok); return 1; }
+        /* A task whose usage exceeds the capacity makes no schedule possible --
+           UNLESS it has duration 0, which occupies no time point at all.  The
+           missing guard fabricated UNSAT (and dropped every such solution under
+           -a) on models that mix d=0 tasks with a small capacity; the MIP
+           encoder, the pairwise rule below and the brute-force oracle all
+           ignore d==0 tasks, which is how the differential gate caught it. */
+        if(ok[i]&&dur[i]>0&&use[i]>cap) { psolve_free(est);psolve_free(lst);psolve_free(dur);psolve_free(use);psolve_free(ok); return 1; }
     }
     /* event sweep over compulsory parts [lst_i, est_i+dur_i) */
     int nev=0;
@@ -2613,7 +2642,7 @@ static long long cp_cum_mk_lb(const long long*d,const long long*r,int n,long lon
         long long Ds=0;
         for(int t=0;t<n;t++){
             int i=idx[t];
-            if(r[i]<=tv||r[i]<=0) continue;
+            if(r[i]<=tv||r[i]<=0||d[i]<=0) continue;   /* d=0: occupies no time, blocks nothing */
             int ok=1;
             for(int b=0;b<ns;b++) if(r[i]+r[S[b]]<=cap){ ok=0; break; }
             if(ok){ S[ns++]=i; Ds+=d[i]; }
@@ -2622,7 +2651,7 @@ static long long cp_cum_mk_lb(const long long*d,const long long*r,int n,long lon
         __int128 Er=0;
         for(int j=0;j<n;j++){
             int inS=0; for(int b=0;b<ns;b++) if(S[b]==j) inS=1;
-            if(inS||r[j]<=0) continue;
+            if(inS||r[j]<=0||d[j]<=0) continue;
             int blocked=1;
             for(int b=0;b<ns;b++) if(r[j]+r[S[b]]<=cap){ blocked=0; break; }
             if(blocked) Er+=(__int128)d[j]*(__int128)r[j];
@@ -3727,25 +3756,28 @@ static int cp_prop_circuit(CP*cp,const CPCR*cr){
         } else { succ[i]=-1; allfixed=0; }
     }
     if(allfixed){
+        if(is_sub){
+            /* Subcircuit: every node is either a fixed point or on exactly one
+               circuit -- and with a full assignment that is exactly "the
+               successors are a permutation of the nodes" (any permutation
+               decomposes into disjoint cycles on its non-fixed points).  The
+               single walk that used to be done here demanded ONE cycle and
+               rejected valid two-circuit solutions such as 1->4->1 with
+               2->3->2. */
+            int ok=1;
+            for(int i=0;i<n&&ok;i++)
+                for(int j=i+1;j<n;j++) if(succ[i]==succ[j]){ ok=0; break; }
+            psolve_free(succ);
+            return ok?0:1;
+        }
         /* exact single-cycle check */
         int *seen=(int*)psolve_calloc((size_t)n,sizeof(int));
-        int start;
-        if(!is_sub) start=0;
-        else { start=-1; for(int i=0;i<n;i++) if(succ[i]!=i){ start=i; break; } }
-        int ok=1;
-        if(start<0) ok=1;               /* subcircuit: all self-loops is allowed */
-        else {
-            int cur=start, cnt=0;
-            do{
-                if(seen[cur]){ ok=0; break; }
-                seen[cur]=1; cnt++; cur=succ[cur];
-            }while(cur!=start);
-            if(ok){
-                if(!is_sub){ if(cnt!=n) ok=0; }
-                else { int nself=0; for(int i=0;i<n;i++) if(succ[i]==i) nself++;
-                       if(cnt!=n-nself) ok=0; }
-            }
-        }
+        int cur=0, cnt=0, ok=1;
+        do{
+            if(seen[cur]){ ok=0; break; }
+            seen[cur]=1; cnt++; cur=succ[cur];
+        }while(cur!=0);
+        if(ok&&cnt!=n) ok=0;
         psolve_free(seen); psolve_free(succ);
         return ok?0:1;
     }
@@ -3768,18 +3800,16 @@ static int cp_prop_circuit(CP*cp,const CPCR*cr){
             vis[nx]=1; cur=nx;
         }
         if(closed){
-            /* size of the closed cycle starting at s */
-            int sz=0; cur=s;
-            do{ sz++; cur=succ[cur]; }while(cur!=s);
+            /* size of the closed cycle starting at s.  For a plain circuit a
+               closed cycle that does not contain every node is fatal.  For a
+               SUBCIRCUIT it is not: other nodes may form their own disjoint
+               cycles, so nothing is pruned here (the old rule returned
+               infeasible for exactly those states and lost the solutions that
+               close a second cycle). */
             if(!is_sub){
+                int sz=0; cur=s;
+                do{ sz++; cur=succ[cur]; }while(cur!=s);
                 if(sz<n){ psolve_free(vis); psolve_free(succ); return 1; }
-            } else {
-                /* any OTHER fixed non-self node outside the cycle is fatal */
-                for(int j=0;j<n;j++){
-                    if(j==s||succ[j]<0) continue;
-                    if(succ[j]==j) continue;
-                    if(!vis[j]){ psolve_free(vis); psolve_free(succ); return 1; }
-                }
             }
         }
         psolve_free(vis);

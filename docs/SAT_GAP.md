@@ -83,7 +83,7 @@ declines a product of two variables as nonlinear; `/` is not evaluated.  See
 | `bool2int(x, y)` (all vars Boolean) | `y ↔ x` |
 | `bool_and/or/xor(x, y, b)` | `b ↔ x op y`, one clause per excluded row |
 | `array_bool_and/or(xs, b)` | `(b → xi)` per element plus `(∧xs → b)` / `(b → ∨xs)` |
-| `array_bool_xor(xs)` | odd parity, enumerated, so capped at 6 elements |
+| `array_bool_xor(xs)` | odd parity, enumerated, so capped at 8 elements (`SATC_XORCAP`) |
 | `array_bool_and/or([], b)` | unit clause (`b` / `¬b`) |
 | `bool_lin_eq/le/ge/lt/gt/ne(as, bs, c)` | a threshold counter over `Σ as_i·bs_i`, plus the negated/complemented row for `>=`, `<`, `>`; `!=` is `<= c-1` or `>= c+1` (§11.1b) |
 | `bool_lin_*_reif(as, bs, c, r)` | the same rows under the guard literal `r`, and the negated ones under `¬r` |

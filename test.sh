@@ -521,8 +521,17 @@ python3 tools/fzn_builtin_audit.py || { echo "fzn_builtin_audit: FAIL"; exit 1; 
 # the binary is absent, and `FZN_CP_SAT=/path/to/fzn-cp-sat` enables it.
 if [ -x "${FZN_CP_SAT:-/home/user/mz/bin/fzn-cp-sat}" ]; then
   LD_LIBRARY_PATH="${MZ_LIB:-/home/user/mz/lib}" python3 tools/fzn_cpsat_verify.py 8 20261104 || { echo "fzn_cpsat_verify: FAIL"; exit 1; }
+elif python3 -c "import ortools" 2>/dev/null; then
+  # No MiniZinc bundle, but OR-Tools is importable: run the same gate against
+  # the reference oracle (tools/fzn_cpsat_ref.py).  The families it covers --
+  # regular, cumulative, circuit/subcircuit, bin packing, network flow -- had NO
+  # differential coverage on machines without the bundle, and that is where
+  # three solver bugs were found (variable-capacity cumulative, six-argument
+  # regular, subcircuit with two disjoint circuits).
+  echo "fzn_cpsat_verify: using the in-process reference oracle (ortools, no fzn-cp-sat)"
+  FZN_CP_SAT=ref python3 tools/fzn_cpsat_verify.py 8 20261104 || { echo "fzn_cpsat_verify: FAIL"; exit 1; }
 else
-  echo "fzn_cpsat_verify: SKIPPED (no fzn-cp-sat oracle at ${FZN_CP_SAT:-/home/user/mz/bin/fzn-cp-sat}; set FZN_CP_SAT to enable)"
+  echo "fzn_cpsat_verify: SKIPPED (no fzn-cp-sat oracle at ${FZN_CP_SAT:-/home/user/mz/bin/fzn-cp-sat} and no ortools; set FZN_CP_SAT=ref after installing ortools)"
 fi
 
 # FlatZinc OUTPUT-layer round-trip (roadmap 6.7): re-parse every emitted

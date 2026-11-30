@@ -472,9 +472,16 @@ def test_constant_arguments() -> None:
     require("UNSATISFIABLE" in out, f"among par miss:\\n{out}")
     out = run_model("constraint fzn_among(1, [1, 2], {});\nsolve satisfy;\n")
     require("UNSATISFIABLE" in out, f"among empty set forces n=0:\\n{out}")
-    # subcircuit on par arrays: valid subcircuits / invalid double cycle
+    # subcircuit on par arrays.  `subcircuit` allows SEVERAL disjoint circuits
+    # (MiniZinc: "the path can be decomposed into multiple circuits, and each
+    # vertex is either on one of the circuits or is a fixed point"), so
+    # [2, 1, 4, 3] -- the two 2-cycles 1<->2 and 3<->4 -- is satisfiable.  The
+    # old expectation here said UNSAT, which is the same single-circuit reading
+    # that made the CP and MIP encodings drop such solutions; the sibling
+    # enumeration pin below (six mappings for n=3) always contradicted it.
     for arr, sat in (("[2, 3, 1]", True), ("[1, 2, 3]", True),
-                     ("[2, 1, 3]", True), ("[2, 1, 4, 3]", False)):
+                     ("[2, 1, 3]", True), ("[2, 1, 4, 3]", True),
+                     ("[2, 3, 1, 4]", True), ("[1, 1, 3, 4]", False)):
         out = run_model(f"constraint fzn_subcircuit({arr});\nsolve satisfy;\n")
         require(("----------" in out) == sat, f"fzn_subcircuit({arr}) sat={sat}:\\n{out}")
     # subcircuit enumeration: n=3 has exactly 1 (identity) + 3 (2-cycles) +
@@ -491,6 +498,21 @@ def test_constant_arguments() -> None:
     vals = {re.search(r"\[([^\]]*)\]", b).group(1).replace(" ", "") for b in blocks}
     require(len(vals) == 6, f"subcircuit n=3 must enumerate 6 mappings, got {len(vals)}:\\n{res}")
     require("==========" in res, f"subcircuit -a completion marker:\\n{res}")
+    # n=4: every permutation of four nodes is a legal subcircuit, so 24 -- the
+    # single-circuit reading stopped at 21 (it lost the two-double-cycle cases)
+    res = run_model(
+        """
+        array [1..4] of var 1..4: xs :: output_array([1..4]);
+        constraint fzn_subcircuit(xs);
+        solve satisfy;
+        """,
+        "-a",
+    )
+    blocks = [b for b in res.split("----------") if "xs =" in b]
+    vals = {re.search(r"\[([^\]]*)\]", b).group(1).replace(" ", "") for b in blocks}
+    require(len(vals) == 24,
+            f"subcircuit n=4 must enumerate 24 permutations, got {len(vals)}:\\n{res}")
+    require("2,1,4,3" in vals, f"two disjoint 2-cycles missing from -a: {sorted(vals)}")
 
 
 def test_declaration_indices_and_honest_unknown() -> None:
@@ -1361,6 +1383,66 @@ def test_unreadable_model_is_not_silent() -> None:
             f"the reader did not name the offending character:\n{result.stderr!r}")
 
 
+def test_zero_duration_cumulative() -> None:
+    """A task with duration 0 occupies no time point.
+
+    Its requirement may then exceed the capacity without making the model
+    infeasible.  The CP timetable rule returned "inconsistent" on `use > cap`
+    without excluding d == 0 tasks, so it fabricated UNSAT and dropped every
+    solution of such a model under -a (the MIP encoder, the pairwise rule and
+    the brute-force oracle all ignore d == 0).
+    """
+    out = run_model(
+        """
+        array [1..3] of var 0..4: s :: output_array([1..3]);
+        constraint fzn_cumulative(s, [0, 1, 2], [2, 1, 1], 1);
+        solve satisfy;
+        """
+    )
+    require("s = array1d(1..3, [" in out, f"d=0 task with r>cap fabricated UNSAT:\n{out}")
+    # the whole solution set, checked against the oracle: only tasks 2 and 3 can
+    # conflict (cap 1), so 80 assignments for b=1 and 125 for b=2
+    out = run_model(
+        """
+        array [1..3] of var 0..4: s :: output_array([1..3]);
+        var 1..2: b :: output_var;
+        constraint fzn_cumulative(s, [0, 1, 2], [2, 1, 1], b);
+        solve satisfy;
+        """,
+        "-a",
+    )
+    require(out.count("----------") == 205,
+            f"-a printed {out.count('----------')} of 205 solutions:\n{out[:400]}")
+
+
+def test_six_arg_regular() -> None:
+    """`ortools_regular(x, Q, S, d, q0, F)`: the six-argument DFA form.
+
+    The five-argument transition-table handler also claimed this name, failed on
+    the shape and returned "unhandled", which stopped the handler chain -- so
+    even a trivially satisfiable DFA answered UNKNOWN.
+    """
+    out = run_model(
+        """
+        array [1..2] of var 1..1: x :: output_array([1..2]);
+        constraint ortools_regular(x, 3, 1, [2, 3, 0], 1, {3});
+        solve satisfy;
+        """
+    )
+    require("x = array1d(1..2, [1, 1]);" in out, f"6-arg DFA not solved:\n{out}")
+    # symbols 1..2, states 1..3; accept only after two 1s (then anything)
+    out = run_model(
+        """
+        array [1..3] of var 1..2: x :: output_array([1..3]);
+        constraint ortools_regular(x, 3, 2, [2, 0, 3, 0, 3, 3], 1, {3});
+        solve satisfy;
+        """,
+        "-a",
+    )
+    require(out.count("----------") == 2, f"6-arg DFA enumeration: {out}")
+    require("[1, 1, 1]" in out and "[1, 1, 2]" in out, f"wrong DFA models:\n{out}")
+
+
 def main() -> int:
     if not SOLVER.exists():
         print(f"missing solver binary: {SOLVER}", file=sys.stderr)
@@ -1383,6 +1465,8 @@ def main() -> int:
         test_cp_allsolutions_reif_clause()
         test_scalar_products()
         test_unreadable_model_is_not_silent()
+        test_zero_duration_cumulative()
+        test_six_arg_regular()
     except AssertionError as exc:
         print(f"FlatZinc semantics test FAILED: {exc}", file=sys.stderr)
         return 1

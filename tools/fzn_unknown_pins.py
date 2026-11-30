@@ -163,6 +163,16 @@ CASES = [
     # tools/fzn_semantics_test.py); a product of two variables is nonlinear and
     # has to be declined honestly.  The lexer used to reject `*` outright, so
     # this model failed the whole read -- exit 1, no verdict, no message.
+    # ---- integer data the reader cannot hold: every number is a double, so a
+    # literal beyond 2^53 has already been rounded before any lane sees it.  The
+    # double MIP lane used to answer the model below with the ROUNDED witness
+    # (x = 9007199254740992, which violates the row it printed a checkmark for).
+    # No lane can be right about this data, so the honest answer is UNKNOWN.
+    ("inexact_int_above_2_53",
+     "var 9007199254740992..9007199254740993: x :: output_var;\n"
+     "var 1..1: y :: output_var;\n"
+     "constraint int_lin_eq([9007199254740993, -1], [y, x], 0);\n"
+     "solve satisfy;\n", "UNKNOWN"),
     ("nonlinear_product",
      "array [1..2] of var 1..3: q :: output_array([1..2]);\n"
      "constraint int_eq(q[1]*q[2], 4);\nsolve satisfy;\n", "UNKNOWN"),

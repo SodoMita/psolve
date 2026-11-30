@@ -3,6 +3,7 @@
 #include "mip.h"
 #include "err.h"
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -769,6 +770,34 @@ static int fz_parse_set_decl(FZModel*m,Token*toks,int nt,const char*src,int ti,F
     return ti;
 }
 
+/* Is this integer literal exactly representable as a double?
+
+   Everything downstream (the CP lane's int64 domains, the SAT lane's
+   coefficients, the MIP lane's rows) starts from the reader's Lin, whose
+   coefficients and constants are doubles, so an integer literal above 2^53 has
+   already lost its low bits by the time any lane sees it.  There is no
+   recovery at that point: `9007199254740993` and `9007199254740992` are the
+   same double, so a model whose only solution is the former was answered with
+   the latter -- an infeasible witness printed with a confident "----------".
+   The honest answer for such data is UNKNOWN, decided here where the literal
+   is still exact text.
+
+   `strtoll` also catches literals that do not fit int64 at all (ERANGE); those
+   cannot be represented exactly in ANY lane either. */
+static int fz_int_literal_inexact(const char*txt,size_t len)
+{
+    if(len==0||len>=32) return 1;              /* absurd: treat as inexact */
+    char buf[32];
+    memcpy(buf,txt,len); buf[len]=0;
+    errno=0;
+    char *end=NULL;
+    long long v=strtoll(buf,&end,10);
+    if(end==buf) return 0;                     /* not an integer literal */
+    if(errno==ERANGE) return 1;                /* outside int64 */
+    unsigned long long a = (v<0) ? (0ULL-(unsigned long long)v) : (unsigned long long)v;
+    return a > (1ULL<<53);                     /* 2^53: last exactly-dense integer */
+}
+
 int fz_read(const char*path,FZModel*m)
 {
     if(!path||!m)return -1;
@@ -780,6 +809,12 @@ int fz_read(const char*path,FZModel*m)
     m->file=psolve_strdup(path);
     Token*toks=0;int nt=0;
     if(lex(src,&toks,&nt)!=0){psolve_free(src);fz_model_free(m);return -1;}
+    /* Exact-integer scan over the token stream: integer literals, whether they
+       sit in a declaration bound, a coefficient array or a constraint's rhs. */
+    for(int i=0;i<nt;i++)
+        if(toks[i].kind==TK_INT&&toks[i].start<toks[i].end&&
+           fz_int_literal_inexact(src+toks[i].start,toks[i].end-toks[i].start))
+            m->inexact_int=1;
     int ti=0;
     while(ti<nt){
         Token*tk=&toks[ti];
@@ -3867,9 +3902,17 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
        is rejected rather than guessed.  The row cap of the table encoding is
        the only limit: an automaton with more than 1024 transitions stays
        UNKNOWN instead of blowing up the selector count. */
+    /* Only the FIVE-argument transition-table form belongs to this block.
+       The six-argument DFA form `ortools_regular(x,Q,S,d,q0,F)` has its own
+       handler further down the chain; claiming the name here made
+       table_values() fail on the shape, return 1 ("unhandled") and stop the
+       chain -- so even a trivially satisfiable DFA answered UNKNOWN and the
+       real handler never ran.  The name is only claimed for nargs==5, so the
+       six-argument call falls through to its own handler. */
     if(strcmp(p,"fzn_regular")==0||strcmp(p,"regular")==0||
-       strcmp(p,"ortools_regular")==0||strcmp(p,"gecode_regular")==0){
-        if(c->nargs<5)return -1;
+       strcmp(p,"gecode_regular")==0||
+       (strcmp(p,"ortools_regular")==0&&c->nargs==5)){
+        if(c->nargs!=5)return (c->nargs<5)?-1:1;
         Lin *xs=NULL;int nx=0;
         long *Q=NULL,*D=NULL,*T=NULL;
         int nQ=0,nD=0,nT=0,ok=0;
@@ -5769,7 +5812,16 @@ reg_done:
            around a closed loop, so one designated anchor node per circuit
            exempts the arc into it.  (Previously every arc was constrained:
            ANY non-trivial (sub)circuit - even a 2-cycle - was infeasible,
-           and par arrays therefore claimed UNSAT for valid inputs.) */
+           and par arrays therefore claimed UNSAT for valid inputs.)
+
+           A SUBCIRCUIT needs none of this.  The rows above already say that
+           every node has one successor and one predecessor, i.e. that the
+           successor array is a permutation of the nodes, and every permutation
+           decomposes into disjoint cycles on its non-fixed points -- which is
+           exactly the subcircuit semantics.  Keeping the anchor block here
+           forced a SINGLE circuit, so a valid model such as 1->4->1 with
+           2->3->2 lost its solutions. */
+        if(!strstr(p,"subcircuit")){
         int *ord = (int*)psolve_malloc((size_t)nx * sizeof(int));
         int *g   = (int*)psolve_malloc((size_t)nx * sizeof(int));
         for(int i=0;i<nx;i++){ ord[i] = b_newvar_float(b, 0.0, (double)nx); g[i] = b_newvar(b, 0.0, 1.0); }
@@ -5798,6 +5850,10 @@ reg_done:
         }
 
         psolve_free(g); psolve_free(ord); psolve_free(in_c); psolve_free(z); free_lins(xs,nx);
+        return 0;
+        }   /* end of the single-circuit (MTZ) block: subcircuits skip it */
+
+        psolve_free(in_c); psolve_free(z); free_lins(xs,nx);
         return 0;
     }
     /* fzn_diffn_k / fzn_diffn_nonstrict_k: k-dimensional non-overlap.  The
@@ -6982,6 +7038,13 @@ void fz_solve(const FZModel*m,FZSolution*sol)
        mentions values this bridge cannot represent, so no verdict beyond
        UNKNOWN is defensible -- in particular no heuristic may fill in for it. */
     if(m->has_set_decl){sol->status=2;return;}
+    /* Integer data the reader cannot hold exactly (see FZModel.inexact_int):
+       every lane starts from doubles, so the model has already been rounded and
+       any verdict would be about a different model than the one on disk. */
+    if(m->inexact_int){
+        fprintf(stderr,"flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
+        sol->status=2;return;
+    }
     int nv=m->nvars; sol->nvars=nv; sol->x=(double*)psolve_calloc((size_t)(nv?nv:1),sizeof(double));
     /* Try the finite-domain CP engine first for pure integer satisfaction
        (solve satisfy) CSPs with combinatorial/nonlinear predicates; it solves

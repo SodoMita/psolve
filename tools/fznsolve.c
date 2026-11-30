@@ -20,8 +20,15 @@ static Options parse_args(int argc, char**argv){
         if (strcmp(argv[a], "-s") == 0) o.show_stats = 1;
         else if (strcmp(argv[a], "-v") == 0) o.verbose = 1;
         else if (strcmp(argv[a], "-a") == 0 || strcmp(argv[a], "--all-solutions") == 0) o.all_solutions = 1;
-        else if (strcmp(argv[a], "-f") == 0 || strcmp(argv[a], "--free-search") == 0) ;
-        else if (strcmp(argv[a], "-p") == 0 && a+1 < argc) a++;
+        /* Accepted for MiniZinc driver compatibility, but they change nothing:
+           say so instead of swallowing them, because a user who asks for 8
+           threads and gets one has no way to tell from the output. */
+        else if (strcmp(argv[a], "-f") == 0 || strcmp(argv[a], "--free-search") == 0)
+            fprintf(stderr, "fznsolve: -f/--free-search: free search is the only strategy; flag ignored\n");
+        else if (strcmp(argv[a], "-p") == 0 && a+1 < argc) {
+            fprintf(stderr, "fznsolve: -p %s: solving is single-threaded; flag ignored\n", argv[a+1]);
+            a++;
+        }
         else if (strcmp(argv[a], "-n") == 0 && a+1 < argc) o.node_limit = atol(argv[++a]);
         else if (strcmp(argv[a], "-t") == 0 && a+1 < argc) o.time_ms = atol(argv[++a]);
         else if (argv[a][0] != '-') o.path = argv[a];
@@ -34,7 +41,7 @@ int main(int argc,char**argv)
     Options opt = parse_args(argc, argv);
     if (!opt.path) { fprintf(stderr,"usage: %s [options] <problem.fzn>\n",argv[0]);
         fprintf(stderr,"  -a/--all-solutions  enumerate all solutions / improving incumbents\n");
-        fprintf(stderr,"  -n N   node limit   -t MS   time limit (s)   -s stats   -v verbose\n"); return 1; }
+        fprintf(stderr,"  -n N   node limit   -t MS   time limit in milliseconds   -s stats   -v verbose\n"); return 1; }
 
     /* Resolve the path into a volatile-qualified copy before setjmp so the
        compiler cannot hold the pointer in a callee-saved register that

@@ -934,6 +934,139 @@ constant `x` over variable and parameter sets, `_reif`, array elements,
 (`declined=33/179`, `cp-sat 58/58`) are unchanged in kind.
 
 
+## 11. What the CP-SAT differential gate found (2026-11-25)
+
+`tools/fzn_cpsat_verify.py` compares `fznsolve`, CP-SAT and a brute-force
+oracle on the solution *sets* of nineteen families (`circuit`, `subcircuit`,
+`inverse`, `count`, `global_cardinality`, `lex`, `nvalue`, `precede`,
+`arg_max`, `table`, `element`, `bin_packing`, `cumulative`,
+`cumulative_opt`, `disjunctive_strict_opt`, `network_flow`,
+`network_flow_cost`, `regular`, `diffn`).  It used to be skipped on every
+machine without the MiniZinc bundle, and its fallback oracle
+(`tools/fzn_cpsat_ref.py`) was itself broken -- so those families had no
+differential coverage at all.  Repairing both (see the last two bullets) turned
+up four defects.
+
+### 11.1 A zero-duration task may exceed the capacity (cumulative)
+
+`cumulative` semantics charge a task's requirement to the time points it
+occupies, `s <= t < s+d`; a `d = 0` task occupies none.  The CP engine's
+time-table rule returned "inconsistent" as soon as `use > cap`, without
+excluding `d == 0`, so
+
+```
+array [1..3] of var 0..4: s;
+constraint fzn_cumulative(s, [0, 1, 2], [2, 1, 1], 1);
+```
+
+answered `=====UNSATISFIABLE=====` although `s = [0, 1, 2]` is a schedule, and
+the `-a` enumeration of the same model with a variable capacity printed 80 of
+its 205 solutions (every `b = 1` one).  The MIP encoder, the pairwise rule and
+the brute-force oracle all skip `d == 0`, which is why the differential gate and
+not the unit pins caught it.  Fixed in `cp_prop_cum_tt`; the class bound
+`cp_cum_mk_lb` likewise drops `d <= 0` tasks from its clique, where a
+zero-duration task must neither occupy time nor block anyone.
+`tools/cumulative_verify.py` now generates `d = 0` tasks with `r > cap` and
+compares the whole `-a` solution count, not just the verdict.
+
+### 11.2 `ortools_regular` (six arguments) always answered UNKNOWN
+
+The DFA form is `ortools_regular(x, Q, S, d, q0, F)`; it has its own handler
+further down the chain.  The five-argument transition-table handler also
+claimed the name, mis-parsed the shape (its transition array must be a multiple
+of three) and returned "unhandled", which *stops* the chain -- so even a
+trivially satisfiable automaton answered `=====UNKNOWN=====`.  The table form now
+claims the name only for `nargs == 5`, so the six-argument call reaches its own
+handler.
+
+### 11.3 `subcircuit` allows several circuits
+
+MiniZinc's `subcircuit` says "the path can be decomposed into multiple
+circuits, and each vertex is either on one of the circuits or is a fixed
+point", i.e. the successor array is any permutation of the nodes.  Both encoders
+had a single-circuit reading:
+
+* CP: the leaf check walked one cycle from the first non-self node and required
+  it to contain every non-self node, so `[2, 1, 4, 3]` (the two 2-cycles
+  `1<->2`, `3<->4`) was rejected; the partial-subtour rule also pruned any state
+  where a closed cycle left another closed node outside it.  The leaf check is
+  now "successors are distinct" (a permutation), and the subtour rule applies to
+  `circuit` only.
+* MIP: the MTZ rank block with "at most one anchor" forces one circuit.  A
+  subcircuit needs none of it -- the row-sum and column-sum rows already make the
+  successor array a permutation -- so the block is skipped for `subcircuit`.
+
+`-a` on `subcircuit(xs)` over four nodes now prints all 24 permutations (21
+before), and the semantics gate pins `[2, 1, 4, 3]` as satisfiable (it asserted
+UNSAT, contradicting its own "six mappings for n = 3" pin).
+
+### 11.4 Integer data beyond 2^53 declines instead of being rounded
+
+Every number reaches the lanes through the reader's `Lin`, whose coefficients
+and constants are doubles.  An integer literal above 2^53 therefore hits the
+solver already rounded, and no lane can tell `9007199254740993` from
+`9007199254740992`:
+
+```
+var 9007199254740992..9007199254740993: x;
+var 1..1: y;
+constraint int_lin_eq([9007199254740993, -1], [y, x], 0);
+```
+
+has the single solution `x = 9007199254740993`, and the double MIP lane used to
+print `x = 9007199254740992` with a confident `----------` -- an infeasible
+witness.  (The coefficient is above `CP_BIG = 2^50`, so the exact int64 CP lane
+declines and the double lane answers; raising `CP_BIG` would not help, because
+the *reader* has already lost the low bit.)
+
+The reader now scans its token stream: an integer literal that a double cannot
+represent exactly (|v| > 2^53, or outside int64) sets `FZModel.inexact_int`, and
+`fz_solve` answers `=====UNKNOWN=====` for the whole model with
+
+```
+flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict
+```
+
+on stderr.  That is the same doctrine as `has_set_decl`: a model the bridge
+cannot represent exactly gets no verdict rather than a verdict about a nearby
+model.  Pinned in `tools/fzn_unknown_pins.py` (`inexact_int_above_2_53`).
+
+### 11.5 64-bit overflow in the linear propagator
+
+`cp_prop_lin` cast `__int128` bounds to `int64_t` unchecked, computed `rhs - 1`
+and `rhs + 1` in `long long`, `cp_intersect` did `q++` up to `INT64_MAX`, and
+`cp_remove_val` stepped a bound inward at the extremes -- all undefined
+behaviour, reachable from ordinary models because an unbounded `var int` is
+stored as `[INT64_MIN, INT64_MAX]`.  A wrapped bound could prune real values
+away or empty an interval and report a false inconsistency.  All of these now go
+through `cp_sat128` (saturating narrow: an unrepresentable bound prunes
+nothing, so clamping is exact for filtering), `rhs ± 1` is kept in 128 bits, the
+interval fill is index-driven, and removing the single value `INT64_MAX` (or
+`MIN`) yields the usual empty marker.  `python3 tools/fuzz_fzn.py --iters 400
+--seed 20261130` (ASan + UBSan) is clean.
+
+### 11.6 The gate itself
+
+`tools/fzn_cpsat_ref.py` (the stand-in for `fzn-cp-sat`) had been reading
+several predicates through the wrong argument slots (circuit/subcircuit took the
+base for the successor array; `bin_packing_capa`/`_load` took the weights from
+the set slot; the four-argument element form, `1..3` range literals and the
+`closed` flag of `global_cardinality` were ignored) and it printed arrays as one
+`x[i] = v;` line per element, which no FlatZinc consumer parses.  It also let a
+handler exception escape as a traceback instead of declining.  All of that is
+repaired, the missing handlers (`arg_max`, `precede_chain`, `network_flow`,
+`network_flow_cost`, `regular`, `cumulative_opt`, `disjunctive_strict_opt`,
+`table_bool`, the bool element form) exist, and anything still untranslatable is
+reported as `UNSUPPORTED` with exit status 3.
+
+`FZN_CP_SAT=ref` runs that reference oracle in-process, and `test.sh` now uses
+it when the MiniZinc bundle is absent but `ortools` is importable -- so the gate
+runs instead of skipping:
+
+`fzn_cpsat_verify: OK=152 WRONG=0 UNKNOWN=0 (seed 20261104, N=8)` and
+`OK=114 WRONG=0 UNKNOWN=0 (seed 7, N=6)`, i.e. every family's solution set
+equals both the brute-force set and CP-SAT's.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

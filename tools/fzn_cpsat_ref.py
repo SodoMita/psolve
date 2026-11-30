@@ -308,6 +308,10 @@ class Builder:
             parts = split_args(expr[len("array2d("):-1])
             lo, hi, w, h = (int(self.res(p)) for p in parts[:4])
             return self.res(parts[4])
+        m = re.fullmatch(r"(-?\d+)\s*\.\.\s*(-?\d+)", expr)
+        if m:                              # `1..3`: a range literal is a set
+            lo, hi = int(m.group(1)), int(m.group(2))
+            return list(range(lo, hi + 1))
         if expr.startswith("[") and expr.endswith("]"):
             inner = expr[1:-1].strip()
             return [self.res(e) for e in split_args(inner)] if inner else []
@@ -390,6 +394,12 @@ class Builder:
                 self.post(name, [a for a in args])
             except Unsupported as exc:
                 self.unsupported.append(f"{name}: {exc}")
+            except Exception as exc:   # noqa: BLE001 - an oracle must not crash
+                # A handler that trips over an argument shape it did not expect
+                # is an UNSUPPORTED constraint, not a reason to traceback: the
+                # model would otherwise be solved with that constraint silently
+                # missing, which is the worst thing a reference oracle can do.
+                self.unsupported.append(f"{name}: handler failed: {exc!r}")
         self.apply_solve(mdl)
         return self.unsupported
 
@@ -572,6 +582,8 @@ class Builder:
         n = self.res(a[2])
         self.m.add(sum(self._count(xs, val)) == n)
 
+    c_count_eq_cst = c_count_eq     # (x, ycst, c): the same body reads a constant
+
     def _count_cmp(self, a, op):
         xs = self.plain(self.res(a[0]))
         val = self.res(a[1])
@@ -613,10 +625,15 @@ class Builder:
 
     def c_global_cardinality(self, a):
         xs = self.plain(self.res(a[0]))
-        cover = self.plain(self.res(a[1]))
+        cover = [int(v) for v in self.plain(self.res(a[1]))]
         counts = self.plain(self.res(a[2]))
+        closed = bool(self.res(a[3])) if len(a) > 3 else True
         for v, c in zip(cover, counts):
             self.m.add(sum(self._count([x for x in xs if v in self.domain_values(x)], v)) == c)
+        if closed:   # every element must take one of the covered values
+            for x in xs:
+                if not isinstance(x, int):
+                    self.m.add_allowed_assignments([x], [(v,) for v in cover])
 
     def c_global_cardinality_closed(self, a):
         self.c_global_cardinality(a)
@@ -628,12 +645,17 @@ class Builder:
 
     def c_global_cardinality_low_up(self, a):
         xs = self.plain(self.res(a[0]))
-        cover = self.plain(self.res(a[1]))
+        cover = [int(v) for v in self.plain(self.res(a[1]))]
         los = self.plain(self.res(a[2]))
         his = self.plain(self.res(a[3]))
+        closed = bool(self.res(a[4])) if len(a) > 4 else False
         for v, lo, hi in zip(cover, los, his):
             n = self.m.new_int_var(lo, hi, f"gcc{v}")
-            self.m.add(sum(self._count(xs, v)) == n)
+            self.m.add(sum(self._count([x for x in xs if v in self.domain_values(x)], v)) == n)
+        if closed:
+            for x in xs:
+                if not isinstance(x, int):
+                    self.m.add_allowed_assignments([x], [(v,) for v in cover])
 
     def c_global_cardinality_low_up_closed(self, a):
         self.c_global_cardinality_low_up(a)
@@ -654,6 +676,7 @@ class Builder:
         self.m.add_allowed_assignments(xs, [t for t in tuples if len(t) == len(xs)])
 
     c_table = c_table_int
+    c_table_bool = c_table_int
 
     def c_array_int_element(self, a):
         idx = self.res(a[0])
@@ -669,6 +692,33 @@ class Builder:
 
     def c_array_var_int_element(self, a):
         self.c_array_int_element(a)
+
+    def _element_with_index_set(self, a):
+        """`ortools_array_var_{int,bool}_element(i, set, x, c)`: the index set is
+        a *fourth* kind of argument -- the position is i - min(set), so the old
+        three-argument reading took the set for the array and the array for the
+        target."""
+        idx = self.res(a[0])
+        index_set = self.res(a[1])
+        arr = self.plain(self.res(a[2]))
+        tgt = self.res(a[3])
+        off = min(index_set) if isinstance(index_set, list) and index_set else 1
+        ivars = [x if not isinstance(x, int) else self.m.new_constant(x) for x in arr]
+        if isinstance(idx, int):
+            pos = idx - off
+            if not (0 <= pos < len(ivars)):
+                raise Unsupported(f"element index {idx} outside {index_set}")
+            self.m.add(ivars[pos] == tgt)
+            return
+        self.m.add_element(idx - off, ivars, tgt)
+
+    def c_array_var_int_element(self, a):
+        if len(a) >= 4:
+            return self._element_with_index_set(a)
+        return self.c_array_int_element(a)
+
+    def c_array_var_bool_element(self, a):
+        return self.c_array_var_int_element(a)
 
     def c_array_int_maximum(self, a):
         out = self.res(a[0])
@@ -718,8 +768,12 @@ class Builder:
     c_set_in = c_int_in
 
     def c_circuit(self, a):
-        xs = self.plain(self.res(a[-1]))
-        off = self.array_offset(a[-1].strip())
+        # `ortools_circuit(x, base)`: the successor array is argument 0 and the
+        # index base is argument 1.  Reading a[-1] collected the base *int* as
+        # the arc list, which produced "add_circuit expects a non-empty array of
+        # arcs" on every instance.
+        xs = self.plain(self.res(a[0]))
+        off = int(self.res(a[1])) if len(a) > 1 else self.array_offset(a[0].strip())
         n = len(xs)
         shifted = []
         for i, x in enumerate(xs):
@@ -727,34 +781,77 @@ class Builder:
             self.m.add(y == x - off)
             shifted.append(y)
         # one arc per (node, successor) pair, guarded by the successor value
-        arcs = []
+        self.m.add_circuit(self._arcs(shifted, n, self_loops=False))
+
+    def c_subcircuit(self, a):
+        """`ortools_subcircuit(x, base)`: the non-fixed successors must form
+        disjoint cycles -- equivalently, they are a bijection of the set of
+        nodes that are not their own successor (every bijection of a finite set
+        is a product of cycles).
+
+        Written out because CP-SAT's primitives cannot say this: add_circuit
+        demands a single circuit, and add_multiple_circuit rejects the self
+        arcs that encode a fixed point (MODEL_INVALID), so a valid sub-circuit
+        model came back UNKNOWN.
+        """
+        xs = self.plain(self.res(a[0]))
+        off = int(self.res(a[1])) if len(a) > 1 else self.array_offset(a[0].strip())
+        n = len(xs)
+        shifted = []
+        for i, x in enumerate(xs):
+            y = self.m.new_int_var(0, n - 1, f"sub{i}")
+            self.m.add(y == x - off)
+            shifted.append(y)
+        fixed = []          # fixed[i] <=> x[i] == base + i (node left out)
+        for i in range(n):
+            b = self.m.new_bool_var(f"fix{i}")
+            self.m.add(shifted[i] == i).only_enforce_if(b)
+            self.m.add(shifted[i] != i).only_enforce_if(b.negated())
+            fixed.append(b)
+        arc = {}
         for i in range(n):
             for j in range(n):
                 if i == j:
+                    continue
+                lit = self.m.new_bool_var(f"sarc{i}_{j}")
+                self.m.add(shifted[i] == j).only_enforce_if(lit)
+                self.m.add(shifted[i] != j).only_enforce_if(lit.negated())
+                arc[(i, j)] = lit
+        for j in range(n):
+            # a non-fixed node has exactly one incoming arc; a fixed node none
+            # (which also forbids an arc into a fixed node)
+            self.m.add(sum(arc[(i, j)] for i in range(n) if i != j) == 1 - fixed[j])
+
+    def _arcs(self, shifted, n, self_loops):
+        """One enforced arc per (node, value) pair of a successor array."""
+        arcs = []
+        for i in range(n):
+            for j in range(n):
+                if i == j and not self_loops:
                     continue
                 lit = self.m.new_bool_var(f"arc{i}_{j}")
                 self.m.add(shifted[i] == j).only_enforce_if(lit)
                 self.m.add(shifted[i] != j).only_enforce_if(lit.negated())
                 arcs.append((i, j, lit))
-        self.m.add_circuit(arcs)
-
-    def c_subcircuit(self, a):
-        self.c_circuit(a)
+        return arcs
 
     def c_inverse(self, a):
+        # ortools_inverse(f, invf, base_f, base_invf): f[i] is an index into invf
+        # (base base_invf) and vice versa.  The two bases were swapped here, so
+        # `f[i] == 1..n` was shifted by the *other* array's base.
         fs = self.plain(self.res(a[0]))
         gs = self.plain(self.res(a[1]))
-        foff = self.array_offset(a[0].strip())
-        goff = self.array_offset(a[1].strip())
+        fbase = int(self.res(a[2])) if len(a) > 2 else 1
+        gbase = int(self.res(a[3])) if len(a) > 3 else 1
         f0 = []
-        for i, f in enumerate(fs):
-            y = self.m.new_int_var(0, len(gs) - 1, f"inv{i}")
-            self.m.add(y == f - goff)
+        for f in fs:
+            y = self.m.new_int_var(0, len(gs) - 1, "")
+            self.m.add(y == f - gbase)
             f0.append(y)
         g0 = []
-        for j, g in enumerate(gs):
-            y = self.m.new_int_var(0, len(fs) - 1, f"invb{j}")
-            self.m.add(y == g - foff)
+        for g in gs:
+            y = self.m.new_int_var(0, len(fs) - 1, "")
+            self.m.add(y == g - fbase)
             g0.append(y)
         self.m.add_inverse(f0, g0)
 
@@ -766,6 +863,14 @@ class Builder:
         self._bin_packing(binv, w, cap, self.array_offset(a[1].strip()))
 
     def c_bin_packing_capa(self, a):
+        # (capa, bin, set, w) or the three-argument (capa, bin, w)
+        if len(a) >= 4:
+            caps = self.plain(self.res(a[0]))
+            binv = self.plain(self.res(a[1]))
+            bset = self.res(a[2])
+            w = self.plain(self.res(a[3]))
+            off = min(bset) if isinstance(bset, list) and bset else 1
+            return self._bin_packing(binv, w, caps, off)
         self.c_bin_packing(a)
 
     def _bin_packing(self, binv, w, cap, off):
@@ -780,10 +885,16 @@ class Builder:
             self.m.add(sum(terms) <= caps[b])
 
     def c_bin_packing_load(self, a):
+        # (load, bin, set, w) or (load, bin, w)
         loads = self.plain(self.res(a[0]))
         binv = self.plain(self.res(a[1]))
-        w = self.plain(self.res(a[2]))
-        off = self.array_offset(a[0].strip())
+        if len(a) >= 4:
+            bset = self.res(a[2])
+            w = self.plain(self.res(a[3]))
+            off = min(bset) if isinstance(bset, list) and bset else 1
+        else:
+            w = self.plain(self.res(a[2]))
+            off = self.array_offset(a[0].strip())
         for b, lv in enumerate(loads):
             terms = []
             for x, wi in zip(binv, w):
@@ -810,6 +921,150 @@ class Builder:
         self.m.add_no_overlap(ivs)
 
     c_disjunctive_strict = c_disjunctive
+
+    def _optional_intervals(self, o, s, d):
+        lits = []
+        for i in range(len(s)):
+            b = self.m.new_bool_var(f"opt{i}")
+            self.m.add(o[i] == 1).only_enforce_if(b)
+            self.m.add(o[i] != 1).only_enforce_if(b.negated())
+            lits.append(b)
+        return [self.m.new_optional_interval_var(s[i], d[i], s[i] + d[i],
+                                                 lits[i], f"oitv{i}")
+                for i in range(len(s))]
+
+    def c_cumulative_opt(self, a):
+        """`ortools_cumulative_opt(o, s, d, r, b)`: task i runs only if o[i]."""
+        o = self.plain(self.res(a[0]))
+        s = self.plain(self.res(a[1]))
+        d = self.plain(self.res(a[2]))
+        r = self.plain(self.res(a[3]))
+        cap = self.res(a[4])
+        self.m.add_cumulative(self._optional_intervals(o, s, d), r, cap)
+
+    def c_disjunctive_strict_opt(self, a):
+        """`ortools_disjunctive_strict_opt(o, s, d)`."""
+        o = self.plain(self.res(a[0]))
+        s = self.plain(self.res(a[1]))
+        d = self.plain(self.res(a[2]))
+        self.m.add_no_overlap(self._optional_intervals(o, s, d))
+
+    def _flow_rows(self, a):
+        arc = self.plain(self.res(a[0]))
+        bal = self.plain(self.res(a[1]))
+        base = int(self.res(a[2]))
+        f = self.plain(self.res(a[3]))
+        if len(arc) % 2:
+            raise Unsupported("arc array is not (src,dst) pairs")
+        E = len(arc) // 2
+        for k, b in enumerate(bal):
+            v = base + k
+            out_terms = [f[i] for i in range(E) if arc[2 * i] == v]
+            in_terms = [f[i] for i in range(E) if arc[2 * i + 1] == v]
+            if not out_terms and not in_terms:
+                zero = self.m.new_int_var(0, 0, "")
+                self.m.add(zero == b)
+                continue
+            expr = sum(out_terms) - sum(in_terms)
+            self.m.add(expr == b)
+        return f
+
+    def c_network_flow(self, a):
+        self._flow_rows(a)
+
+    def c_network_flow_cost(self, a):
+        f = self._flow_rows(a)
+        w = self.plain(self.res(a[4]))
+        c = self.res(a[5])
+        self.m.add(c == sum(w[i] * f[i] for i in range(len(f))))
+
+    def c_regular(self, a):
+        """`ortools_regular(x, Q, S, d, q0, F)`: DFA acceptance over 1..S."""
+        xs = self.plain(self.res(a[0]))
+        Q = int(self.res(a[1]))
+        S = int(self.res(a[2]))
+        d = [int(v) for v in self.plain(self.res(a[3]))]
+        q0 = int(self.res(a[4]))
+        F = [int(v) for v in self.res(a[5])]
+        if Q < 1 or S < 1 or len(d) != Q * S:
+            raise Unsupported(f"DFA shape Q={Q} S={S} |d|={len(d)}")
+        states = [self.m.new_int_var(1, Q, f"rq{i}") for i in range(len(xs) + 1)]
+        self.m.add(states[0] == q0)
+        triples = [(q, s, d[(q - 1) * S + (s - 1)])
+                   for q in range(1, Q + 1) for s in range(1, S + 1)
+                   if 1 <= d[(q - 1) * S + (s - 1)] <= Q]
+        if not triples:
+            if xs:            # no live transition: no word is accepted
+                self.m.add_allowed_assignments([states[0]], [(-1,)])
+                return
+            triples = []      # empty word: acceptance is decided by q0 alone
+        for t in range(len(xs)):
+            self.m.add_allowed_assignments([states[t], xs[t], states[t + 1]], triples)
+        if not F:
+            self.m.add(states[len(xs)] == 0)   # rejects: no state outside 1..Q
+        else:
+            self.m.add_allowed_assignments([states[len(xs)]], [(q,) for q in F])
+
+    # The multiplier's sign selects the extremum: or-tools encodes arg_min as
+    # `arg_max(x, z, mi, -1)`, so a negative multiplier means "first minimum".
+    def c_arg_max_int(self, a):
+        self._arg_extremum(a, want_max=int(self.res(a[3])) > 0)
+
+    def c_arg_max_bool(self, a):
+        self._arg_extremum(a, want_max=int(self.res(a[3])) > 0)
+
+    def c_arg_min_int(self, a):
+        self._arg_extremum(a, want_max=int(self.res(a[3])) < 0)
+
+    def c_arg_min_bool(self, a):
+        self._arg_extremum(a, want_max=int(self.res(a[3])) < 0)
+
+    def _arg_extremum(self, a, *, want_max):
+        """`ortools_arg_{max,min}_{int,bool}(x, z, mi, m)`: z is the index
+        (offset mi) of the FIRST extremum, scaled by |m|."""
+        xs = self.plain(self.res(a[0]))
+        z = self.res(a[1])
+        mi = int(self.res(a[2]))
+        m = int(self.res(a[3]))
+        scale = abs(m) or 1
+        n = len(xs)
+        lits = []
+        for i, x in enumerate(xs):
+            b = self.m.new_bool_var(f"arg{i}")
+            self.m.add(z == mi + scale * i).only_enforce_if(b)
+            self.m.add(z != mi + scale * i).only_enforce_if(b.negated())
+            for j in range(n):
+                if want_max:
+                    self.m.add(x >= xs[j]).only_enforce_if(b)
+                else:
+                    self.m.add(x <= xs[j]).only_enforce_if(b)
+            for j in range(i):     # earlier ties are excluded: FIRST extremum
+                if want_max:
+                    self.m.add(xs[j] < x).only_enforce_if(b)
+                else:
+                    self.m.add(xs[j] > x).only_enforce_if(b)
+            lits.append(b)
+        self.m.add(sum(lits) == 1)
+
+    def c_precede_chain_int(self, a):
+        """`ortools_precede_chain_int(T, X)`: if t appears, an earlier s does."""
+        T = [int(v) for v in self.plain(self.res(a[0]))]
+        X = self.plain(self.res(a[1]))
+        for k in range(len(T) - 1):
+            s, t = T[k], T[k + 1]
+            seen = []
+            for x in X:
+                b = self.m.new_bool_var("")
+                self.m.add(x == t).only_enforce_if(b)
+                self.m.add(x != t).only_enforce_if(b.negated())
+                if seen:
+                    self.m.add_bool_or(seen).only_enforce_if(b)
+                else:
+                    self.m.add(b == 0)     # t may not be the first element
+                sb = self.m.new_bool_var("")
+                self.m.add(x == s).only_enforce_if(sb)
+                self.m.add(x != s).only_enforce_if(sb.negated())
+                seen.append(sb)
 
     def c_diffn(self, a):
         xs = self.plain(self.res(a[0]))
@@ -948,15 +1203,34 @@ def _canon(name):
 
 
 class Collector(cp_model.CpSolverSolutionCallback):
-    def __init__(self, names, limit):
+    def __init__(self, cols, limit):
         super().__init__()
-        self.names = names
+        self.cols = cols
         self.limit = limit
         self.sols = []
+        self.seen = set()
         self.stop = False
 
+    def snapshot(self, solver):
+        snap = {}
+        for label, lo, exprs in self.cols:
+            vals = [solver.value(e) if not isinstance(e, int) else e for e in exprs]
+            snap[label] = tuple(vals) if lo is not None else vals[0]
+        return snap
+
     def on_solution_callback(self):
-        self.sols.append({n: self.value(v) for n, v in self.names})
+        # CP-SAT enumerates every VARIABLE, so the auxiliary literals this
+        # builder introduces (reification flags, lex prefixes, arc selectors)
+        # make it report the same output tuple many times.  Deduplicate on the
+        # output projection and apply the limit to distinct solutions -- with the
+        # raw stream the `-a` count was both duplicated and truncated (lex over
+        # four 3-valued positions reported 2586 of 3321).
+        snap = self.snapshot(self)
+        key = tuple(snap[label] for label, _, _ in self.cols)
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        self.sols.append(snap)
         if len(self.sols) >= self.limit:
             self.stop = True  # noqa: F841
             self.stop_search()
@@ -975,17 +1249,27 @@ def run(path, all_solutions=False, limit=10000, workers=1, time_limit=None,
     b.scalars = mdl.scalars
     unsupported = b.build(mdl)
     t2 = time.perf_counter()
-    names = []
+    # Output specification: (label, index_base, [exprs]).  index_base is None
+    # for a scalar; arrays keep their declaration range so the printer can emit
+    # `array1d(lo..hi, [...])` instead of one unparseable line per element.
+    cols = []
+    seen = set()
     for name in mdl.outputs:
         try:
-            names.append((name, b.var(name)))
+            cols.append((name, None, [b.var(name)]))
+            seen.add(name)
         except Unsupported:
             pass
     for aname, off, size in mdl.output_arrays:
-        arr = b.res(aname) if (aname in b.arrays or aname in b.var_arrays) else []
-        for i in range(size):
-            if i < len(arr) and not isinstance(arr[i], int):
-                names.append((f"{aname}[{off + i}]", arr[i]))
+        if aname in b.arrays or aname in b.var_arrays or aname in b.alias_arrays:
+            arr = b.res(aname)
+        else:
+            arr = []
+        if not arr:
+            continue
+        exprs = [arr[i] if i < len(arr) else 0 for i in range(size)]
+        cols.append((aname, off, exprs))
+        seen.add(aname)
     solver = cp_model.CpSolver()
     solver.parameters.num_search_workers = workers
     if time_limit:
@@ -993,13 +1277,14 @@ def run(path, all_solutions=False, limit=10000, workers=1, time_limit=None,
     sols = []
     if all_solutions:
         solver.parameters.enumerate_all_solutions = True
-        cb = Collector(names, limit)
+        cb = Collector(cols, limit)
         status = solver.solve(b.m, cb)
         sols = cb.sols
     else:
         status = solver.solve(b.m)
+        sols = []
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            sols = [{n: solver.value(v) for n, v in names}]
+            sols = [Collector(cols, limit).snapshot(solver)]
     t3 = time.perf_counter()
     # UNSAT is a proof too; only an optimum limited by a time/node cap is not
     proven = status in (cp_model.OPTIMAL, cp_model.INFEASIBLE)
@@ -1019,15 +1304,22 @@ def run(path, all_solutions=False, limit=10000, workers=1, time_limit=None,
         "solve_s": t3 - t2,
         "total_s": t3 - t0,
         "unsupported": unsupported,
-        "names": [n for n, _ in names],
+        "names": [(label, lo) for label, lo, _ in cols],
     }
 
 
 def format_output(res):
     lines = []
     for sol in res["solutions"]:
-        for name in res["names"]:
-            lines.append(f"{name} = {sol[name]};")
+        # `x = array1d(1..n, [..]);` is what a FlatZinc consumer parses; the
+        # previous `x[1] = 3;` lines were readable by nothing but this file.
+        for name, lo in res["names"]:
+            v = sol[name]
+            if lo is None:
+                lines.append(f"{name} = {v};")
+            else:
+                body = ", ".join(str(e) for e in v)
+                lines.append(f"{name} = array1d({lo}..{lo + len(v) - 1}, [{body}]);")
         lines.append("----------")
     if res["status"] == "UNSAT":
         lines.append("=====UNSATISFIABLE=====")
