@@ -102,12 +102,12 @@ the row, and the implied form one. Two caps keep the auxiliary set bounded
 (20 000 variables per row, 200 000 per model): above them the lane declines and
 the CP engine answers, which the missing lane marker makes visible.
 
-Two notes on the corner cases, both of which were bugs first: a constant
-selector folds (`false ↔ row` is `¬row`, `true ↔ row` is the row, while
-`false → row` is *vacuous* and must emit nothing), and the auxiliary variables
-live above the model's own, so the core is created wide enough to hold them —
-`sat_add_clause` drops out-of-range literals, and a dropped auxiliary literal
-would silently weaken the row instead of failing.
+Two corners were bugs first. A constant selector folds, and it does not fold the
+same way in every mode: `true ↔ row` is the row, `false ↔ row` is `¬row`, but
+`false → row` is *vacuous* and must emit nothing. And the auxiliary variables
+have to live above the model's own, so the core is created wide enough to hold
+them — `sat_add_clause` drops out-of-range literals, and a dropped auxiliary
+literal would silently weaken the row instead of failing.
 
 Two properties were bugs before they were tests, and both are now gated:
 
