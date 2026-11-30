@@ -115,6 +115,12 @@ typedef struct {
        as ignored on stderr instead of being silently dropped, and the objective
        of an annotated minimize/maximize is still read (it used to be lost). */
     char *search_ann;
+    /* An objective the reader could not turn into a linear form (`x*x`, a name
+       that is not a variable, `div`/`mod`...).  The solve item used to fall
+       back to `satisfy` in silence, so a MINIMIZE model was answered with an
+       arbitrary witness that looked like an ordinary solution.  The text is
+       kept for the notice; fz_solve declines the model (status 2). */
+    char *objective_bad;
     /* solve item */
     int  solve_kind;   /* 0 satisfy, 1 minimize, 2 maximize */
     FZLin objective;   /* for minimize/maximize */

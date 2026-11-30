@@ -1489,6 +1489,36 @@ def test_solve_annotations() -> None:
         """
     )
     require("b = true;" in out, f"annotated bool maximize:\n{out}")
+    # An objective the reader cannot turn into a linear form must NOT fall back
+    # to `satisfy`: `solve minimize x*x` used to print an arbitrary `x = 1`
+    # with no optimality claim and no warning -- a witness presented as if it
+    # answered the model.
+    for bad in ("x*x", "zz", "x div 2"):
+        with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+            f.write(f"var 1..5: x :: output_var;\nsolve minimize {bad};\n")
+            path = pathlib.Path(f.name)
+        try:
+            result = subprocess.run([str(SOLVER), str(path)], text=True,
+                                    capture_output=True, timeout=10)
+        finally:
+            path.unlink(missing_ok=True)
+        require(result.returncode == 0, f"unreadable objective {bad!r}: {result.stderr}")
+        require("=====UNKNOWN=====" in result.stdout,
+                f"unreadable objective {bad!r} was answered anyway: {result.stdout}")
+        require("objective is not a linear expression" in result.stderr,
+                f"unreadable objective {bad!r} was not reported: {result.stderr!r}")
+    # ... while representable objectives over the same shapes still solve
+    out = run_model(
+        """
+        array [1..3] of var 0..9: q :: output_array([1..3]);
+        constraint int_le(q[1], 4);
+        solve maximize q[1];
+        """
+    )
+    require("q = array1d(1..3, [4, 0, 0]);" in out, f"indexed objective lost: {out}")
+    out = run_model("var 1..5: x :: output_var;\nsolve minimize 5;\n")
+    require("==========" in out and "objective=5" in out,
+            f"constant objective lost: {out}")
     # ... and the ignored strategy is reported rather than swallowed
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
         f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"

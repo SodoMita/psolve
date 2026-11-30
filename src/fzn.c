@@ -891,7 +891,14 @@ int fz_read(const char*path,FZModel*m)
                     while(j<nt&&!(toks[j].kind==TK_SYM&&strcmp(toks[j].text,";")==0)){e=toks[j].end;j++;}
                     char*ob=psolve_strndup(src+s,e-s);
                     Lin ol;memset(&ol,0,sizeof(ol));
-                    if(parse_lin(m,ob,&ol)!=0){m->solve_kind=0;psolve_free(ob);ti=(j<nt?j+1:j);continue;}
+                    if(parse_lin(m,ob,&ol)!=0){
+                        /* Never answer a different question: an objective the
+                           reader cannot represent leaves the model unsolvable
+                           here, it does not make it a satisfaction problem. */
+                        m->solve_kind=0;
+                        if(!m->objective_bad)m->objective_bad=psolve_strdup(ob);
+                        psolve_free(ob);ti=(j<nt?j+1:j);continue;
+                    }
                     /* copy local Lin into FZLin objective */
                     m->objective.n=ol.n;
                     m->objective.idx=(int*)psolve_malloc((size_t)(ol.n?ol.n:1)*sizeof(int));
@@ -7085,6 +7092,17 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         fprintf(stderr,"flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
         sol->status=2;return;
     }
+    /* See FZModel.objective_bad: the model asks for an optimum of an expression
+       no lane can represent, so no answer here would be an answer to this
+       model.  Declining is the only honest option (`satisfy` would hand back a
+       witness with no optimality claim and no warning). */
+    if(m->objective_bad){
+        char buf[140];
+        snprintf(buf,sizeof buf,"%.120s",m->objective_bad);
+        fprintf(stderr,"flatzinc: objective is not a linear expression (\"%s\"%s): no verdict\n",
+                buf, strlen(m->objective_bad)>=120?"...":"");
+        sol->status=2;return;
+    }
     int nv=m->nvars; sol->nvars=nv; sol->x=(double*)psolve_calloc((size_t)(nv?nv:1),sizeof(double));
     /* Try the finite-domain CP engine first for pure integer satisfaction
        (solve satisfy) CSPs with combinatorial/nonlinear predicates; it solves
@@ -7379,5 +7397,6 @@ void fz_model_free(FZModel*m){
     FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c);c=nx;}
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
     psolve_free(m->search_ann);m->search_ann=NULL;
+    psolve_free(m->objective_bad);m->objective_bad=NULL;
     memset(m,0,sizeof(*m));
 }

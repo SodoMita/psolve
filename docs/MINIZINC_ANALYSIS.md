@@ -1111,6 +1111,26 @@ fznsolve: search truncated after 1 nodes (node limit 1, time limit 0 ms): no pro
 
 Pinned in `test_solve_annotations` (a `-n 1` run of an integer program).
 
+### 11.9 An unreadable objective used to be answered as `satisfy`
+
+`parse_lin` is what turns the objective text of a solve item into columns and
+coefficients.  When it failed -- `solve minimize x*x;`, an objective naming
+something that is not a variable, `x div 2` -- the reader set `solve_kind = 0`
+and carried on.  The model was then answered as a satisfaction problem: an
+arbitrary witness was printed, with no `==========` and no stderr line, which is
+indistinguishable from a correct answer to anyone reading the output.
+
+Such a model is now declined (status 2, `=====UNKNOWN=====`):
+
+```
+flatzinc: objective is not a linear expression ("x*x"): no verdict
+```
+
+Representable objectives are untouched -- constants (`solve minimize 5;`),
+negation (`-x`), coefficient products (`2*x + 1`) and array elements
+(`maximize q[1]`) all still solve, and are pinned next to the three declines in
+`test_solve_annotations`.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
