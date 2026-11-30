@@ -60,9 +60,10 @@ Mechanism checklist after this change:
 
 Every predicate below is translated to CNF by *forbidding* the assignments it
 excludes: one clause per excluded assignment, built from the negated operand
-values. Operands are single Boolean variables or the constants `true`/`false`,
-so a clause that is trivially satisfied or an empty clause falls out of the
-same simplification instead of needing its own path. The linear rows are the one
+values. Operands are single Boolean variables, the complemented form `1 - x`
+that MiniZinc writes for a negated literal, or the constants `true`/`false`, so
+a clause that is trivially satisfied or an empty clause falls out of the same
+simplification instead of needing its own path. The linear rows are the one
 exception: they are encoded with a sequential counter instead of an enumeration
 (§11.1b). Anything not in this table declines and keeps the CP/LP lanes.
 
@@ -74,6 +75,7 @@ exception: they are encoded with a sequential counter instead of an enumeration
 | `bool_*_reif(x, y, b)` | same, with `b` as a third operand in every forbidden row |
 | `int_eq/ne/le/lt/ge/gt` (all vars Boolean) | identical to the `bool_*` form |
 | `bool_not(x, y)` | `y ↔ ¬x` |
+| `bool2int(x, y)` (all vars Boolean) | `y ↔ x` |
 | `bool_and/or/xor(x, y, b)` | `b ↔ x op y`, one clause per excluded row |
 | `array_bool_and/or(xs, b)` | `(b → xi)` per element plus `(∧xs → b)` / `(b → ∨xs)` |
 | `array_bool_xor(xs)` | odd parity, enumerated, so capped at 6 elements |
@@ -134,6 +136,23 @@ no single-verdict run takes:
   repeated the 119th for ever (it died on memory; the standalone harness caught
   the repeated model and the violated blocking clauses).  `sat_add_clause` now
   orders the literals so the watched pair is never a false-at-level-0 literal.
+
+Three more shapes were holes rather than bugs, and one of them was a hole in
+*every* fast lane: `bool_clause([x[1]], [1 - x[2]])`, `array_bool_and([y, 1-z], b)`
+and `bool_clause_reif([p], [q], 1 - r)` all came back `UNKNOWN` — the CDCL lane
+declined them (its element forms were `x` or a constant, and a decline is
+invisible without the marker), and the CP engine cannot parse the form either.
+They now go through one shared operand converter, so every element path
+(scalar, array, clause, both clause polarities) accepts the same three forms.
+
+The cross-lane differential (§11.3) then paid for itself immediately: it
+reported the same 10-variable model enumerating 512 solutions in each lane and
+**no** solution in common. The CDCL lane was right; the LP/MIP bridge reduced a
+reified argument to its variable index and silently dropped the sign and the
+constant, so `bool_clause_reif([x5], [x1, x6], 1 - x8)` reified `x8` itself
+(`array_bool_and/or` had the same reduction). A bridge term that is not a plain
+variable now gets one fresh 0/1 column pinned to it, which fixes the sign bug and
+constant arguments at once.
 
 And one illusion, measured the hard way: a check that only compares verdicts
 cannot tell whether the CDCL lane answered or quietly declined and let the
@@ -253,7 +272,9 @@ Both are hard gates in `test.sh`:
 * `python3 tools/fzn_sat_verify.py 8 20261125` — the routing through the
   bridge: random CNF (verdict *and* witness vs truth tables), pigeonhole
   UNSAT, satisfiable pigeonhole, random connective formulas (§11.1a) evaluated
-  against a truth table, the linear rows (every relation and mode over eight
+  against a truth table, over every operand form the encoders accept (`x`,
+  `1 - x`, `true`/`false`, in scalars, clause arrays and connectives), the
+  linear rows (every relation and mode over eight
   coefficient/operand shapes — positive, negative, zero, repeated, constant
   operands — against their own truth tables, plus random rows mixed into the
   connective formulas), and `-a` enumeration equality against brute force or
@@ -261,9 +282,12 @@ Both are hard gates in `test.sh`:
   variable outside the output array must not duplicate a printed solution, an
   unsatisfiable model must end the loop on exhaustion, and `-a` over a model
   whose encoding introduces auxiliary variables must still print each solution
-  once). Every verdict *and every enumeration* is also required to come from the
-  CDCL lane: the marker must be on stderr, so a fallback that answers the same
-  set still fails. The benchmark adds the linear vocabulary: rows built from a
+  once), and the cross-lane differential described in §11.1a (the same model
+  twice, once with a dummy non-Boolean declaration the CDCL lane declines: the
+  two lanes have to print the same solution set, and if the reference lane gives
+  up the case is decided by the truth table instead). Every verdict *and every
+  enumeration* is also required to come from the CDCL lane: the marker must be
+  on stderr, so a fallback that answers the same set still fails. The benchmark adds the linear vocabulary: rows built from a
   planted assignment (so the verdict is known by construction, and a wrong one
   fails the run) and a clause model with ten rows, where a decline to CP is a
   55x slowdown and therefore a visible failure.

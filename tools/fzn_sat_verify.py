@@ -286,8 +286,8 @@ def case_diff_lanes(lines, evals, nvars, tmp, name, verbose=False):
     elif va != vb:
         bad = "verdict %s != %s across lanes" % (va, vb)
     elif set(sa) != set(sb):
-        bad = "solution sets differ across lanes (CDCL only %d, CP only %d)" % (
-            len(set(sa) - set(sb)), len(set(sb) - set(sa)))
+        bad = "solution sets differ across lanes (CDCL only %d, CP only %d) model: %s" % (
+            len(set(sa) - set(sb)), len(set(sb) - set(sa)), " | ".join(lines))
     elif len(sa) != len(set(sa)):
         bad = "duplicate models printed (%d prints, %d distinct)" % (len(sa), len(set(sa)))
     if verbose:
@@ -315,11 +315,15 @@ def php_sat_models(n):
 # oracle can never drift apart into the same bug.
 
 def _lit(rng, nvars):
-    """A Boolean operand: a variable (returns text, getter) or a constant."""
-    if rng.random() < 0.15:
+    """A Boolean operand: a variable (returns text, getter), a constant, or the
+    complemented `1 - x` form MiniZinc uses for a negated literal."""
+    r = rng.random()
+    if r < 0.15:
         c = rng.choice([0, 1])
         return ("true" if c else "false"), (lambda m, c=c: c)
     v = rng.randrange(nvars)
+    if r < 0.35:
+        return "1 - x[%d]" % (v + 1), (lambda m, v=v: 1 - m[v])
     return "x[%d]" % (v + 1), (lambda m, v=v: m[v])
 
 
@@ -457,7 +461,13 @@ _CONSTS = {"true": 1, "false": 0}
 
 
 def _oval(expr, m):
-    return _CONSTS[expr] if expr in _CONSTS else m[int(expr[2:-1]) - 1]
+    """Value of an operand expression: `true`/`false`, `x[i]`, or the
+    complemented form `1 - x[i]` that MiniZinc writes for a negated literal."""
+    if expr in _CONSTS:
+        return _CONSTS[expr]
+    if expr.startswith("1 - "):
+        return 1 - m[int(expr[len("1 - x["):-1]) - 1]
+    return m[int(expr[2:-1]) - 1]
 
 
 def _val(expr, m):
@@ -525,7 +535,7 @@ def systematic_cases():
             "bool_ge": lambda a, b: a >= b, "bool_gt": lambda a, b: a > b}
     conns = {"bool_and": lambda p, q: p & q, "bool_or": lambda p, q: p | q,
              "bool_xor": lambda p, q: p ^ q}
-    ops = _V3 + ["false", "true"]
+    ops = _V3 + ["false", "true", "1 - x[2]", "1 - x[3]"]
     cases = []
     for name, f in rels.items():
         for a in ops:
@@ -545,9 +555,14 @@ def systematic_cases():
                     cases.append(("constraint %s(%s, %s, %s);" % (name, a, b, r),
                                   lambda m, fn=fn, a=a, b=b, r=r:
                                   int(_oval(r, m) == int(fn(_oval(a, m), _oval(b, m))))))
+    for a in ops:
+        for b in ops:
+            cases.append(("constraint bool2int(%s, %s);" % (a, b),
+                          lambda m, a=a, b=b: int(_oval(a, m) == _oval(b, m))))
     arrays = [["true"], ["false"], ["x[1]"], ["x[1]", "x[2]"],
               ["x[1]", "false"], ["x[1]", "x[2]", "x[3]"], ["true", "x[2]", "false"],
-              ["x[1]", "x[1]"]]
+              ["x[1]", "x[1]"], ["1 - x[1]"], ["x[1]", "1 - x[2]"],
+              ["1 - x[1]", "1 - x[2]", "x[3]"]]
     for arr in arrays:
         txt = ", ".join(arr)
         for r in ops:

@@ -1098,6 +1098,26 @@ static void b_put(Builder*b,char rel,double rhs,const Lin*l){
     for(int i=0;i<l->n;i++){r->idx[i]=l->idx[i];r->coef[i]=l->coef[i];}
 }
 
+/* The reified argument of a clause/array predicate has to be a Boolean *operand*:
+   a variable, the complemented form `1 - x`, a constant, or any other 0/1-valued
+   expression.  The rows below work on a variable index, so anything that is not
+   a plain variable gets a fresh 0/1 column pinned to the term.  Reducing the term
+   to its variable index instead (what this used to do) silently dropped the sign
+   and the constant: `bool_clause_reif([x5], [x1, x6], 1 - x8)` reified x8 itself,
+   and the bridge then returned models that violated the constraint they came
+   from -- the CDCL lane disagreed on half of a 10-variable model, which is how
+   it was found. */
+static int b_bool_operand(Builder*b,const Lin*rb){
+    if(rb->n==1&&rb->coef[0]==1.0&&rb->constant==0.0) return rb->idx[0];
+    int q=b_newvar(b,0.0,1.0);
+    Lin e; memset(&e,0,sizeof(e));
+    lin_term(&e,q,1.0);
+    lin_into(&e,rb,-1.0);
+    b_put(b,'=',0.0,&e);
+    lin_free(&e);
+    return q;
+}
+
 /* Tight-enough bounds for a linear form over the builder boxes.  The FlatZinc
    bridge deliberately gives every variable a finite box, so these are also
    usable for exact integer big-M encodings. */
@@ -2962,8 +2982,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         int r = -1; Lin rb;
         if(reified){
             if(parse_lin(m,c->args[2],&rb)!=0){free_lins(pos,np);free_lins(neg,ng);return -1;}
-            r = rb.n==1?rb.idx[0]:-1;
-            if(r<0){free_lins(pos,np);free_lins(neg,ng);lin_free(&rb);return -1;}
+            r = b_bool_operand(b,&rb);       /* rb is freed with the branch below */
         }
         /* t = sum(pos) - sum(neg) + n_neg = number of true literals.
            Par literals fold into the constant term (previously they were
@@ -3010,8 +3029,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         Lin*arr;int narr;
         if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
         Lin rb; if(parse_lin(m,c->args[1],&rb)!=0){free_lins(arr,narr);return -1;}
-        int r = rb.n==1?rb.idx[0]:-1;
-        if(r<0){free_lins(arr,narr);lin_free(&rb);return -1;}
+        int r = b_bool_operand(b,&rb);       /* rb is freed with the branch below */
         /* sum x = s ; for AND: r <= x_i (all), r >= sum-(n-1)
            for OR:  r >= x_i (all), r <= sum.
            Par literals: a par false decides AND (r = 0), a par true decides
@@ -6239,20 +6257,40 @@ static void satc_forbid(SatCnf*cnf,const SatOperand*ops,const int*vals,int n){
     satc_add(cnf,lits,k);
 }
 
+/* One Boolean operand out of a parsed linear form: a constant, a variable, or
+   the complemented form `1 - x`.  MiniZinc writes a negated literal that way
+   inside arrays (`bool_clause([x[1]], [1 - x[2]])`, `array_bool_and([y, 1-z], b)`),
+   so every element path goes through here -- an element form the encoder does
+   not accept turns into a decline, and a decline of every lane is `UNKNOWN`.
+   Returns 0 on success, -1 when the form is not a Boolean operand. */
+static int satc_from_lin(const Lin*li,SatOperand*op){
+    if(li->n==0){
+        if(fabs(li->constant)<=1e-12){ op->is_const=1; op->c=0; op->lit=0; return 0; }        /* TOLSHEET TOL-FZN-SATCL */
+        if(fabs(li->constant-1.0)<=1e-12){ op->is_const=1; op->c=1; op->lit=0; return 0; }     /* TOLSHEET TOL-FZN-SATCL */
+        return -1;
+    }
+    if(li->n==1){
+        if(fabs(li->constant)<=1e-12&&fabs(li->coef[0]-1.0)<=1e-12){                  /* TOLSHEET TOL-FZN-SATCL */
+            op->is_const=0; op->c=0; op->lit=li->idx[0]+1; return 0;
+        }
+        if(fabs(li->constant-1.0)<=1e-12&&fabs(li->coef[0]+1.0)<=1e-12){              /* TOLSHEET TOL-FZN-SATCL */
+            op->is_const=0; op->c=0; op->lit=-(li->idx[0]+1); return 0;   /* 1 - x */
+        }
+    }
+    return -1;
+}
+
+static void satc_negate(SatOperand*op){
+    if(op->is_const) op->c=!op->c;
+    else op->lit=-op->lit;
+}
+
 /* Parse one scalar Boolean operand.  Returns 0 on success, -1 when the term is
    not a Boolean variable or constant (then the lane declines). */
 static int satc_operand(FZModel*m,const char*arg,SatOperand*op){
     Lin l;
     if(parse_lin(m,arg,&l)!=0) return -1;
-    int rc=-1;
-    if(l.n==0){
-        if(fabs(l.constant)<=1e-12){ op->is_const=1; op->c=0; op->lit=0; rc=0; }        /* TOLSHEET TOL-FZN-SATCL */
-        else if(fabs(l.constant-1.0)<=1e-12){ op->is_const=1; op->c=1; op->lit=0; rc=0; }  /* TOLSHEET TOL-FZN-SATCL */
-    } else if(l.n==1&&fabs(l.constant)<=1e-12&&fabs(l.coef[0]-1.0)<=1e-12){             /* TOLSHEET TOL-FZN-SATCL */
-        op->is_const=0; op->c=0; op->lit=l.idx[0]+1; rc=0;
-    } else if(l.n==1&&fabs(l.constant-1.0)<=1e-12&&fabs(l.coef[0]+1.0)<=1e-12){         /* TOLSHEET TOL-FZN-SATCL */
-        op->is_const=0; op->c=0; op->lit=-(l.idx[0]+1); rc=0;      /* 1 - x  ==  not x */
-    }
+    int rc=satc_from_lin(&l,op);
     lin_free(&l);
     return rc;
 }
@@ -6543,6 +6581,7 @@ static int fz_satc_empty_array(const char*s){
 static int fz_satc_pred(const char*p){
     static const char*ok[]={
         "bool_clause","bool_clause_reif","bool_not","bool_and","bool_or","bool_xor",
+        "bool2int",
         "array_bool_and","array_bool_or","array_bool_xor",NULL };
     for(int i=0;ok[i];i++) if(!strcmp(p,ok[i])) return 1;
     int rel,mode;
@@ -6644,6 +6683,13 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
             satc_rel2(&cnf,&a,&b,rel,reif);
             continue;
         }
+        if(!strcmp(p,"bool2int")){            /* both sides Boolean: y <-> x */
+            SatOperand a,b;
+            if(c->nargs<2||satc_operand((FZModel*)m,c->args[0],&a)!=0||
+               satc_operand((FZModel*)m,c->args[1],&b)!=0){fail=1;break;}
+            satc_rel2(&cnf,&a,&b,0/*==*/,0);
+            continue;
+        }
         if(!strcmp(p,"bool_not")){
             SatOperand a,b;
             if(c->nargs<2||satc_operand((FZModel*)m,c->args[0],&a)!=0||
@@ -6669,17 +6715,9 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
             SatOperand ops[SATC_MAXLIT+1]; int vals[SATC_MAXLIT+1]; int k=0;
             for(int i=0;i<an&&!fail;i++){
                 SatOperand op;
-                Lin*li=&arr[i];
-                /* reuse the scalar path by round-tripping through a Lin */
-                if(li->n==0){
-                    if(fabs(li->constant)<=1e-12){op.is_const=1;op.c=0;op.lit=0;}            /* TOLSHEET TOL-FZN-SATCL */
-                    else if(fabs(li->constant-1.0)<=1e-12){op.is_const=1;op.c=1;op.lit=0;}     /* TOLSHEET TOL-FZN-SATCL */
-                    else fail=1;
-                } else if(li->n==1&&fabs(li->constant)<=1e-12&&fabs(li->coef[0]-1.0)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
-                    op.is_const=0;op.c=0;op.lit=li->idx[0]+1;
-                } else fail=1;
-                if(!fail&&k<SATC_MAXLIT) ops[k++]=op;
-                else if(!fail) fail=1;                        /* array too long for one clause */
+                if(satc_from_lin(&arr[i],&op)!=0) fail=1;
+                else if(k<SATC_MAXLIT) ops[k++]=op;
+                else fail=1;                                  /* array too long for one clause */
             }
             if(arr)free_lins(arr,an);
             if(fail)break;
@@ -6725,23 +6763,20 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
             if(fz_satc_empty_array(c->args[1])) ng=0;
             else if(parse_array((FZModel*)m,c->args[1],&na,&ng)!=0){if(pa)free_lins(pa,np);fail=1;break;}
             SatOperand ops[SATC_MAXLIT+1]; int vals[SATC_MAXLIT+1]; int k=0;
-            for(int i=0;i<np&&!fail;i++){
+            for(int i=0;i<np&&!fail;i++){                    /* positive literals */
                 SatOperand op;
-                if(pa[i].n==1&&fabs(pa[i].coef[0]-1.0)<=1e-12&&fabs(pa[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
-                    op.is_const=0;op.c=0;op.lit=pa[i].idx[0]+1;
-                } else if(pa[i].n==0){ op.is_const=1;op.c=pa[i].constant!=0.0;op.lit=0;
-                    if(fabs(pa[i].constant)>1e-12&&fabs(pa[i].constant-1.0)>1e-12)fail=1;      /* TOLSHEET TOL-FZN-SATCL */
-                } else fail=1;
-                if(!fail&&k<SATC_MAXLIT) ops[k++]=op; else if(!fail) fail=1;
+                if(satc_from_lin(&pa[i],&op)!=0) fail=1;
+                else if(k<SATC_MAXLIT) ops[k++]=op;
+                else fail=1;
             }
-            for(int i=0;i<ng&&!fail;i++){
+            for(int i=0;i<ng&&!fail;i++){                    /* negative literals */
                 SatOperand op;
-                if(na[i].n==1&&fabs(na[i].coef[0]-1.0)<=1e-12&&fabs(na[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
-                    op.is_const=0;op.c=0;op.lit=-(na[i].idx[0]+1);
-                } else if(na[i].n==0){ op.is_const=1;op.c=na[i].constant==0.0;op.lit=0;
-                    if(fabs(na[i].constant)>1e-12&&fabs(na[i].constant-1.0)>1e-12)fail=1;      /* TOLSHEET TOL-FZN-SATCL */
-                } else fail=1;
-                if(!fail&&k<SATC_MAXLIT) ops[k++]=op; else if(!fail) fail=1;
+                if(satc_from_lin(&na[i],&op)!=0) fail=1;
+                else {
+                    satc_negate(&op);                        /* ¬element, whichever form it was */
+                    if(k<SATC_MAXLIT) ops[k++]=op;
+                    else fail=1;
+                }
             }
             if(pa)free_lins(pa,np);
             if(na)free_lins(na,ng);
