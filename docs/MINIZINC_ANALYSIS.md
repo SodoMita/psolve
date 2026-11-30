@@ -1067,6 +1067,50 @@ runs instead of skipping:
 `OK=114 WRONG=0 UNKNOWN=0 (seed 7, N=6)`, i.e. every family's solution set
 equals both the brute-force set and CP-SAT's.
 
+### 11.7 An annotated solve item used to lose its objective
+
+`solve :: int_search(...) minimize e;` put the search annotation between `solve`
+and the keyword.  The solve-item branch required an identifier immediately after
+`solve`, so an annotated item fell through the whole block: the annotation was
+never read, and neither was the objective.  For `satisfy` that is invisible (kind
+0 is the default), but
+
+```
+var 0..5: x;
+solve :: int_search([x], first_fail, indomain_min, complete) maximize x;
+```
+
+printed `x = 0` -- an arbitrary witness for a maximization problem, with no
+optimality claim to warn the reader.  The annotation is now consumed (parens,
+brackets and braces balanced, stopping at `satisfy`/`minimize`/`maximize`) and the
+objective is read exactly as in an unannotated model.
+
+The strategy itself is still not implemented -- there is no LCG, no restarts and
+no per-lane decision strategy (see the gap list below) -- so the annotation is
+reported instead of being accepted silently:
+
+```
+flatzinc: search annotation ignored (the engine has no decision strategies): int_search([x], first_fail, indomain_min, complete)
+```
+
+That is advisory in MiniZinc too, so the model is still solved, in this engine's
+own order.  Pinned in `tools/fzn_semantics_test.py`
+(`test_solve_annotations`: annotated maximize/minimize over the CP lane, an
+annotated float objective over the MIP lane, and the notice itself).
+
+### 11.8 A truncated search says which limit truncated it
+
+status 4 ("a search limit stopped the search") prints `=====UNKNOWN=====` like
+every other honest decline, but the MIP lane's default node cap (200 000) was
+invisible: a model that hit it just answered UNKNOWN, with nothing to suggest
+that `-n` lifts it or that the model needs a bound.  The CLI now reports it:
+
+```
+fznsolve: search truncated after 1 nodes (node limit 1, time limit 0 ms): no proven verdict
+```
+
+Pinned in `test_solve_annotations` (a `-n 1` run of an integer program).
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

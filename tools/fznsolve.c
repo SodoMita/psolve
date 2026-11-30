@@ -148,6 +148,14 @@ int main(int argc,char**argv)
         printf("%%%%mzn-stat: solveTime=%.6f\n", secs);   /* microsecond resolution */
         printf("%%%%mzn-stat-end\n");
     }
+    /* status 4 is "a search limit truncated the search", and it prints as
+       =====UNKNOWN===== like every other honest decline.  Say WHICH limit: the
+       MIP lane's default node cap (200000) is otherwise invisible, so a large
+       model would just answer UNKNOWN with no hint that -n (or a bound) lifts
+       it.  The time limit goes through the same path. */
+    if (sol.status == 4)
+        fprintf(stderr, "fznsolve: search truncated after %ld nodes (node limit %ld, time limit %ld ms): no proven verdict\n",
+                sol.nodes, opt.node_limit, opt.time_ms);
     if (opt.verbose && sol.status != 0)
         fprintf(stderr, "fznsolve: status=%d nodes=%ld\n", sol.status, sol.nodes);
 done:

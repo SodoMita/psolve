@@ -1443,6 +1443,73 @@ def test_six_arg_regular() -> None:
     require("[1, 1, 1]" in out and "[1, 1, 2]" in out, f"wrong DFA models:\n{out}")
 
 
+def test_solve_annotations() -> None:
+    """`solve :: int_search(...) minimize ...;` keeps its objective."""
+    # The annotated solve item used to fall through the parser (it required an
+    # identifier right after `solve`), so the OBJECTIVE was dropped and the
+    # model was answered as a satisfaction problem: maximize x printed x = 0
+    # with no optimality claim.  Annotations are advisory, but the objective is
+    # not.
+    out = run_model(
+        """
+        var 0..5: x :: output_var;
+        solve :: int_search([x], first_fail, indomain_min, complete) maximize x;
+        """
+    )
+    require("x = 5;" in out, f"annotated maximize lost its objective:\n{out}")
+    require("==========" in out, f"annotated optimum not claimed:\n{out}")
+    out = run_model(
+        """
+        var 0..5: x :: output_var;
+        solve :: int_search([x], input_order, indomain_max, complete) minimize x + 3;
+        """
+    )
+    require("x = 0;" in out, f"annotated minimize lost its objective:\n{out}")
+    out = run_model(
+        """
+        var 0.0..5.0: x :: output_var;
+        var 0..3: k :: output_var;
+        constraint int_le(k, 2);
+        solve :: int_search([k], input_order, indomain_min, complete) maximize x + 1.5;
+        """
+    )
+    require("x = 5;" in out, f"annotated float objective (MIP lane) lost:\n{out}")
+    # ... and the ignored strategy is reported rather than swallowed
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"
+                "constraint all_different_int(q);\n"
+                "solve :: seq_search([int_search(q, input_order, indomain_max, complete)]) satisfy;\n")
+        path = pathlib.Path(f.name)
+    try:
+        result = subprocess.run([str(SOLVER), str(path)], text=True,
+                                capture_output=True, timeout=10)
+    finally:
+        path.unlink(missing_ok=True)
+    require(result.returncode == 0, f"annotated satisfy failed: {result.stderr}")
+    require("q = array1d(1..3, [" in result.stdout, f"annotated satisfy: {result.stdout}")
+    require("search annotation ignored" in result.stderr,
+            f"the ignored strategy was not reported: {result.stderr!r}")
+    require("seq_search" in result.stderr,
+            f"the notice does not name the annotation: {result.stderr!r}")
+    # A truncated search prints UNKNOWN like every other honest decline; the CLI
+    # has to say which limit did it, or the MIP lane's default node cap (200000)
+    # is invisible and the user has no idea that -n lifts it.
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write("var 0..50: x :: output_var;\nvar 0..50: y :: output_var;\n"
+                "var 0.0..0.5: f :: output_var;\n"
+                "constraint int_lin_le([3, 7], [x, y], 200);\n"
+                "solve maximize 5*x + 4*y + f;\n")
+        path = pathlib.Path(f.name)
+    try:
+        result = subprocess.run([str(SOLVER), "-n", "1", str(path)], text=True,
+                                capture_output=True, timeout=10)
+    finally:
+        path.unlink(missing_ok=True)
+    require("=====UNKNOWN=====" in result.stdout, f"node-capped run: {result.stdout}")
+    require("search truncated" in result.stderr and "node limit 1" in result.stderr,
+            f"the truncation was not reported: {result.stderr!r}")
+
+
 def main() -> int:
     if not SOLVER.exists():
         print(f"missing solver binary: {SOLVER}", file=sys.stderr)
@@ -1467,6 +1534,7 @@ def main() -> int:
         test_unreadable_model_is_not_silent()
         test_zero_duration_cumulative()
         test_six_arg_regular()
+        test_solve_annotations()
     except AssertionError as exc:
         print(f"FlatZinc semantics test FAILED: {exc}", file=sys.stderr)
         return 1

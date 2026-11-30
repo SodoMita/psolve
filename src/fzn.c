@@ -854,7 +854,36 @@ int fz_read(const char*path,FZModel*m)
                 continue;
             }
             if(is_kw(kw,"solve")){
-                ti++;if(ti<nt&&toks[ti].kind==TK_IDENT){
+                ti++;
+                /* Search annotations: `solve :: int_search(...) minimize ...;`.
+                   They used to be skipped only by accident -- the branch below
+                   requires an IDENT right after `solve`, so an annotated solve
+                   item fell through the whole block.  For `satisfy` that is
+                   invisible (kind 0 is the default), but an annotated
+                   MINIMIZE/MAXIMIZE lost its objective and the model was
+                   answered as a satisfaction problem, printing an arbitrary
+                   (arbitrarily bad) witness as if it were optimal.
+                   The annotation text is kept so the ignored-strategy notice
+                   can name it. */
+                while(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"::")==0){
+                    size_t s0=toks[ti].end;
+                    while(s0<strlen(src)&&isspace((unsigned char)src[s0]))s0++;
+                    int j=ti+1;size_t e=s0;int depth=0;
+                    while(j<nt){
+                        if(toks[j].kind==TK_SYM){
+                            const char*tx=toks[j].text;
+                            if(strcmp(tx,"(")==0||strcmp(tx,"[")==0||strcmp(tx,"{")==0)depth++;
+                            else if(strcmp(tx,")")==0||strcmp(tx,"]")==0||strcmp(tx,"}")==0){ if(depth>0)depth--; else break; }
+                            else if(depth==0&&strcmp(tx,";")==0)break;
+                        } else if(depth==0&&toks[j].kind==TK_IDENT&&
+                                  (is_kw(toks[j].text,"satisfy")||is_kw(toks[j].text,"minimize")||is_kw(toks[j].text,"maximize")))
+                            break;
+                        e=toks[j].end;j++;
+                    }
+                    if(!m->search_ann&&e>s0)m->search_ann=psolve_strndup(src+s0,e-s0);
+                    ti=j;
+                }
+                if(ti<nt&&toks[ti].kind==TK_IDENT){
                     if(is_kw(toks[ti].text,"satisfy")){m->solve_kind=0;ti++;if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0)ti++;continue;}
                     int sk=0;if(is_kw(toks[ti].text,"minimize"))sk=1;else if(is_kw(toks[ti].text,"maximize"))sk=2;else continue;
                     m->solve_kind=sk;ti++;
@@ -7041,6 +7070,17 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     /* Integer data the reader cannot hold exactly (see FZModel.inexact_int):
        every lane starts from doubles, so the model has already been rounded and
        any verdict would be about a different model than the one on disk. */
+    /* The engine has no decision strategies (no LCG, no restarts, no per-lane
+       search): an annotation that asks for one is reported, never silently
+       accepted.  It is advisory in MiniZinc too, so the model is still solved
+       -- with this engine's own order. */
+    if(m->search_ann){
+        char buf[200];
+        size_t n=strlen(m->search_ann);
+        snprintf(buf,sizeof buf,"%.160s",m->search_ann);
+        fprintf(stderr,"flatzinc: search annotation ignored (the engine has no decision strategies): %s%s\n",
+                buf, n>=160?"...":"");
+    }
     if(m->inexact_int){
         fprintf(stderr,"flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
         sol->status=2;return;
@@ -7338,5 +7378,6 @@ void fz_model_free(FZModel*m){
     psolve_free(m->decls);
     FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c);c=nx;}
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
+    psolve_free(m->search_ann);m->search_ann=NULL;
     memset(m,0,sizeof(*m));
 }

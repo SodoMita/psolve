@@ -110,6 +110,11 @@ typedef struct {
        no lane can answer for the model as written.  fz_solve reports UNKNOWN
        rather than a verdict about a nearby model. */
     int  inexact_int;
+    /* Text of the solve item's search annotation (`:: int_search(...)`), or
+       NULL.  The engine has no decision strategies: the annotation is reported
+       as ignored on stderr instead of being silently dropped, and the objective
+       of an annotated minimize/maximize is still read (it used to be lost). */
+    char *search_ann;
     /* solve item */
     int  solve_kind;   /* 0 satisfy, 1 minimize, 2 maximize */
     FZLin objective;   /* for minimize/maximize */
