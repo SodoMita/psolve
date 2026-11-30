@@ -494,11 +494,12 @@ python3 tools/fzn_set_verify.py 6 7 || { echo "fzn_set_verify: FAIL"; exit 1; }
 #   sat-selftest   the core alone vs exhaustive truth tables and pigeonhole
 #                  (an UNSAT family that brute force cannot reach at n>=6);
 #   fzn_sat_verify the routing through the bridge: verdicts, witness validity,
-#                  the connective encodings (random + exhaustive sweep), and that
-#                  the CDCL lane -- not a fallback -- produced each verdict,
-#                  and `-a` enumeration through that same lane: the printed
-#                  solution set must equal the brute-force/pigeonhole oracle,
-#                  each model printed once, so the set is lane-independent.
+#                  the connective and linear-row encodings (random + exhaustive
+#                  sweeps vs truth tables), that the CDCL lane -- not a fallback
+#                  -- produced each verdict, `-a` enumeration through that same
+#                  lane (the printed set must equal the brute-force/pigeonhole
+#                  oracle, each model once), and a cross-lane differential
+#                  against the CP engine on the same models.
 make sat-selftest >/dev/null 2>&1
 ./sat-selftest >/dev/null || { echo "sat-selftest: FAIL"; exit 1; }
 python3 tools/fzn_sat_verify.py 8 20261125 || { echo "fzn_sat_verify: FAIL"; exit 1; }

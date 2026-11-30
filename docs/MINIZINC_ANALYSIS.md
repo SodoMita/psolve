@@ -899,14 +899,19 @@ minimisation, LBD restarts, tiered clause-DB reduction) and `fz_sat_try` routes
 every pure Boolean model to it -- all decision variables Boolean, every
 constraint one of `bool_clause`, `bool_clause_reif`, `bool_not`,
 `bool_and/or/xor`, `array_bool_and/or/xor`, `bool_eq/ne/le/lt/ge/gt` (and their
-`_reif` forms, plus the `int_*` comparisons when every variable is Boolean),
-and `solve satisfy` -- including `-a` all-model enumeration, which the lane now
+`_reif` forms, plus the `int_*` comparisons when every variable is Boolean, and
+`bool_lin_*`/`int_lin_*` rows with their `_reif`/`_imp` forms -- so a `sum` over
+Booleans no longer drops the model out of the lane), and `solve satisfy` --
+including `-a` all-model enumeration, which the lane now
 answers itself by re-solving under a blocking clause per model (the printed
 solution set is deduplicated on the output array, so `-a` output does not depend
 on which lane answered).  Each predicate is encoded to CNF by forbidding the
-assignments it excludes; models it declines keep the previous behaviour (CP
-engine, then LP-based MIP).  `bool_lin_eq/le` cardinality rows are the Boolean
-vocabulary this lane still hands to the CP/MIP lanes.
+assignments it excludes, except the linear rows, which use a threshold counter
+(`S[i][t] <-> "the first i terms sum to at most t"`, divided by the gcd of the
+weights and bounded by an auxiliary-variable cap); models it declines keep the
+previous behaviour (CP engine, then LP-based MIP).  `bool2int` and
+`array_bool_element` are the Boolean vocabulary this lane still hands to the
+CP/MIP lanes.
 
 Measured against CaDiCaL 1.5.3 on the standard families, the gap on clause
 search went from 10³-10⁴x to a small constant factor: random 3-SAT 0.7x-8x
@@ -919,6 +924,6 @@ satisfiable pigeonhole) and `tools/fzn_sat_verify.py` (routing, witnesses,
 satisfiable pigeonhole and a no-repeats check) are hard gates in `test.sh`;
 `tools/sat_gap_bench.py` reproduces the table and fails on any verdict
 mismatch, on any row a fallback lane answered, and on any enumeration whose
-count is off.  What is still missing -- inprocessing, `bool_lin_*` cardinality
-rows, clause-heavy mixed models in the CDCL lane, DRAT, assumptions, a DIMACS
+count is off.  What is still missing -- inprocessing, `bool2int`/element,
+clause-heavy models that mention integer variables, DRAT, assumptions, a DIMACS
 front end -- is listed in §11.4 of docs/SAT_GAP.md.

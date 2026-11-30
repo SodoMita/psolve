@@ -15,8 +15,8 @@ Three lanes can answer a clause model, in this order:
 
 1. **The CDCL core** (`src/sat.c`, `src/sat.h`) — used when every decision
    variable is Boolean, every constraint is one of the predicates in §11.1a
-   (clauses, the Boolean connectives, the relations and their reified forms),
-   and the model is `solve satisfy`, `-a` included.  It is a textbook
+   (clauses, the Boolean connectives, the relations, and the linear rows — plain,
+   reified or implied), and the model is `solve satisfy`, `-a` included.  It is a textbook
    MiniSat/Glucose-class solver: two-watched-literal propagation, VSIDS
    activity with phase saving, 1-UIP learning with local clause minimisation,
    Glucose-style LBD restarts with a Luby fallback, and LBD-based learnt-clause
@@ -53,6 +53,7 @@ Mechanism checklist after this change:
 | DRAT/LRAT proof output | **absent** (LP/MIP still has Farkas certificates) |
 | DIMACS CNF input | **absent** — clauses only through FlatZinc |
 | `-a` all-model enumeration through the CDCL core | **present** (blocking clause over every declared variable, per-model witness re-check, output-wise dedupe shared with the LP/MIP driver) |
+| auxiliary variables from the encodings | **present** (Tseitin for the counter states; the core is sized above the model's variables, the blocking clause is not) |
 | parallelism | **absent** |
 
 ### 11.1a What the CDCL lane encodes
@@ -61,8 +62,9 @@ Every predicate below is translated to CNF by *forbidding* the assignments it
 excludes: one clause per excluded assignment, built from the negated operand
 values. Operands are single Boolean variables or the constants `true`/`false`,
 so a clause that is trivially satisfied or an empty clause falls out of the
-same simplification instead of needing its own path. Anything not in this table
-declines and keeps the CP/LP lanes.
+same simplification instead of needing its own path. The linear rows are the one
+exception: they are encoded with a sequential counter instead of an enumeration
+(§11.1b). Anything not in this table declines and keeps the CP/LP lanes.
 
 | predicate | CNF |
 |---|---|
@@ -76,6 +78,36 @@ declines and keeps the CP/LP lanes.
 | `array_bool_and/or(xs, b)` | `(b → xi)` per element plus `(∧xs → b)` / `(b → ∨xs)` |
 | `array_bool_xor(xs)` | odd parity, enumerated, so capped at 6 elements |
 | `array_bool_and/or([], b)` | unit clause (`b` / `¬b`) |
+| `bool_lin_eq/le/ge/lt/gt/ne(as, bs, c)` | a threshold counter over `Σ as_i·bs_i`, plus the negated/complemented row for `>=`, `<`, `>`; `!=` is `<= c-1` or `>= c+1` (§11.1b) |
+| `bool_lin_*_reif(as, bs, c, r)` | the same rows under the guard literal `r`, and the negated ones under `¬r` |
+| `bool_lin_*_imp(as, bs, c, r)` | the same row under the guard `r` (one direction only) |
+| `int_lin_*` (all vars Boolean) | identical to the `bool_lin_*` form |
+
+### 11.1b How a linear row becomes clauses
+
+`Σ coef_j·x_j REL rhs` is encoded as a dynamic programme over thresholds, not by
+enumerating assignments (which is exponential in the row length). After
+normalization — negative coefficients move to the complement of the variable,
+`a·x = a + |a|·(1-x)`, so every weight is positive, and the row is divided by
+the gcd of its weights and its bound — the encoder introduces
+`S[i][t] ↔ (the first i terms sum to at most t)` for `t = 0..min(k, Σw)` and one
+layer per term, states the terminal threshold (`S[n][k]`, or the same clause
+under a guard literal) and nothing else. So a row over `n` variables with bound
+`k` costs `n·(k+1)` auxiliary variables and at most six clauses per state, and a
+gcd of `g` costs `g` times less: a row with coefficients `1000` and bound `1000`
+is encoded as a 1-bound cardinality row. `>= k` is the same construction over
+the negated literals with bound `Σw - k`; `!= k` gets one fresh selector
+variable (`s → <= k-1`, `¬s → >= k+1`); the reified form is both directions of
+the row, and the implied form one. Two caps keep the auxiliary set bounded
+(20 000 variables per row, 200 000 per model): above them the lane declines and
+the CP engine answers, which the missing lane marker makes visible.
+
+Two notes on the corner cases, both of which were bugs first: a constant
+selector folds (`false ↔ row` is `¬row`, `true ↔ row` is the row, while
+`false → row` is *vacuous* and must emit nothing), and the auxiliary variables
+live above the model's own, so the core is created wide enough to hold them —
+`sat_add_clause` drops out-of-range literals, and a dropped auxiliary literal
+would silently weaken the row instead of failing.
 
 Two properties were bugs before they were tests, and both are now gated:
 
@@ -154,6 +186,28 @@ engine that answered `-a` before this change (commit `c73f1e2`):
 Every count is exact and no model is printed twice (`php_sat8`, 40 320 models,
 is left out of the table because the CP engine cannot reach it at all).
 
+Linear rows (`bool_lin_*` / `int_lin_*`), the vocabulary MiniZinc emits for a
+`sum` over Booleans — the CP column is commit `c73f1e2`, when one such row
+dropped the whole model out of the CDCL lane:
+
+| instance | CDCL lane | CP engine |
+|---|---|---|
+| 400 clauses + 10 rows over 10 vars (`mix_clause_lin`) | **9.4 ms** | 520 ms (**55x**) |
+| 25 rows over 50 vars, planted SAT (`lin50_25`) | **2.8 ms** | 4 ms |
+| 40 equality rows over 100 vars (`lin_eq100_40`) | **5.5 ms** | 6 ms |
+| 25 rows + one contradictory pair (`lin_unsat50_25`) | **2.8 ms** (0 decisions) | 4 ms |
+
+The mixed row is the point of the change: ten cardinality rows used to be
+enough to route a 400-clause model to the CP engine, which has no learning and
+rescans every constraint per propagation. On rows *without* clauses the CP
+engine is competitive (it propagates them cheaply, while the counters cost
+auxiliary variables), so the gain there is coverage — the lane no longer
+declines and `-a` enumerates them — not raw speed. One shape stays out of
+reach on purpose: an at-most-k / at-least-k+1 pair over the same variables is a
+counting contradiction, exponential for resolution whatever the encoding, so it
+is not used as a benchmark instance (the `unsat` row contradicts by propagation
+instead).
+
 What the numbers say:
 
 * The 10³–10⁴x gap on random CNF is **gone**: 0.7x–8x, i.e. within a small
@@ -199,12 +253,20 @@ Both are hard gates in `test.sh`:
 * `python3 tools/fzn_sat_verify.py 8 20261125` — the routing through the
   bridge: random CNF (verdict *and* witness vs truth tables), pigeonhole
   UNSAT, satisfiable pigeonhole, random connective formulas (§11.1a) evaluated
-  against a truth table, and `-a` enumeration equality against brute force or
+  against a truth table, the linear rows (every relation and mode over eight
+  coefficient/operand shapes — positive, negative, zero, repeated, constant
+  operands — against their own truth tables, plus random rows mixed into the
+  connective formulas), and `-a` enumeration equality against brute force or
   the pigeonhole oracle (php_sat(3/4/5) must print 6/24/120 models, an aux
-  variable outside the output array must not duplicate a printed solution, and
-  an unsatisfiable model must end the loop on exhaustion). Every verdict *and
-  every enumeration* is also required to come from the CDCL lane: the marker
-  must be on stderr, so a fallback that answers the same set still fails.
+  variable outside the output array must not duplicate a printed solution, an
+  unsatisfiable model must end the loop on exhaustion, and `-a` over a model
+  whose encoding introduces auxiliary variables must still print each solution
+  once). Every verdict *and every enumeration* is also required to come from the
+  CDCL lane: the marker must be on stderr, so a fallback that answers the same
+  set still fails. The benchmark adds the linear vocabulary: rows built from a
+  planted assignment (so the verdict is known by construction, and a wrong one
+  fails the run) and a clause model with ten rows, where a decline to CP is a
+  55x slowdown and therefore a visible failure.
 
 ### 11.4 What is still missing before "a full SAT solver"
 
@@ -213,12 +275,16 @@ In the order that pays:
 1. **Inprocessing** — clause vivification, subsumption/strengthening, and
    bounded variable elimination.  This is what closes the PHP n ≥ 10 gap and
    it is also the largest remaining payoff on structured instances.
-2. **Extend the CDCL lane's reach further** — (a) `bool_lin_eq/le`
-   (cardinality rows) via a sequential-counter encoding, the last Boolean
-   vocabulary this lane still declines; (b) keep clause-heavy *mixed* models in
-   a CDCL lane instead of the LP lane (which is ~250x worse on the same CNF);
+2. **Extend the CDCL lane's reach further** — (a) `bool2int` and
+   `array_bool_element`, the remaining Boolean vocabulary this lane declines;
+   (b) keep clause-heavy *mixed* models in a CDCL lane when they mention
+   integer variables: only pure-Boolean models reach it today, so one `var int`
+   still sends a CNF-shaped model to the LP lane (~250x worse on the same CNF);
    (c) `-a` under an objective (`solve optimize`, enumerating the improving
-   solutions) still goes to the MIP lane.
+   solutions) still goes to the MIP lane; (d) the linear rows use the
+   threshold counter of §11.1b, so a row whose bound exceeds the caps (or a
+   clause model that is mostly counting contradictions) still declines —
+   a totalizer or a BDD with better sharing is the natural next encoding.
 3. **DRAT/LRAT output** so Boolean UNSAT verdicts are checkable by third
    parties, matching what the Farkas certificates do for the LP/MIP lanes.
 4. **Assumptions + incremental solving** (shared clause DB across calls) if a

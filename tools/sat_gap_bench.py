@@ -79,6 +79,80 @@ def php_sat(n, m=None):
     return cl, m * n
 
 
+def lin_instance(nv, seed, nrows=20, eq=False, unsat=False):
+    """A `bool_lin_*` model (weighted 0/1 rows -- knapsack-shaped rather than
+    clause-shaped, which is what MiniZinc emits for `sum` over Booleans).  Every
+    row is built *from* a planted assignment so the instance is satisfiable; the
+    `unsat` variant adds one contradictory pair instead."""
+    rng = random.Random(seed)
+    sol = [rng.randrange(2) for _ in range(nv)]
+    out = []
+    for _ in range(nrows):
+        k = rng.randrange(2, min(nv, 10) + 1)
+        vs = rng.sample(range(nv), k)
+        coefs = [rng.choice([-2, -1, 1, 2, 3]) for _ in vs]
+        s = sum(c * sol[v] for c, v in zip(coefs, vs))
+        out.append((coefs, vs, s if eq else s + rng.randrange(0, 3),
+                    "eq" if eq else "le"))
+    if unsat:
+        # contradiction by propagation: every variable 0, and one variable 1.
+        # (An at-most-k / at-least-k+1 pair over the same variables would be a
+        # counting contradiction -- exponentially hard for resolution, which is
+        # a property of the instance, not of the encoding.)
+        out.append(([1] * nv, list(range(nv)), 0, "le"))
+        out.append(([1], [nv // 2], 1, "ge"))
+    return out
+
+
+def write_lin_fzn(rows, nv, path, output=False):
+    with open(path, "w") as f:
+        f.write("array [1..%d] of var bool: x%s;\n"
+                % (nv, " :: output_array([1..%d])" % nv if output else ""))
+        for coefs, vs, rhs, rel in rows:
+            f.write("constraint bool_lin_%s([%s], [%s], %d);\n"
+                    % (rel, ", ".join(str(c) for c in coefs),
+                       ", ".join("x[%d]" % (v + 1) for v in vs), rhs))
+        f.write("solve satisfy;\n")
+
+
+def mixed_instance(nv, nclauses, nrows, seed):
+    """A clause model with a few weighted rows on top -- the shape MiniZinc emits
+    for a Boolean model that also contains a `sum`.  Before the linear rows were
+    encoded, a single one of them dropped the whole model out of the CDCL lane.
+    Clauses contain a literal satisfied by the planted assignment, and every row
+    is built from it, so the instance is satisfiable by construction."""
+    rng = random.Random(seed)
+    sol = [rng.randrange(2) for _ in range(nv)]
+    cl = []
+    for _ in range(nclauses):
+        vs = rng.sample(range(nv), 3)
+        lits = [v + 1 if rng.random() < 0.5 else -(v + 1) for v in vs]
+        if not any((l > 0) == (sol[abs(l) - 1] == 1) for l in lits):
+            lits[0] = -lits[0]                       # plant a satisfied literal
+        cl.append(lits)
+    rows = []
+    for _ in range(nrows):
+        vs = rng.sample(range(nv), min(10, nv))
+        rows.append(([1] * len(vs), vs, sum(sol[v] for v in vs) + 2, "le"))
+    return cl, rows
+
+
+def write_mixed_fzn(cl, rows, nv, path):
+    with open(path, "w") as f:
+        f.write("array [1..%d] of var bool: x;\n" % nv)
+        for c in cl:
+            pos = [abs(l) for l in c if l > 0]
+            neg = [abs(l) for l in c if l < 0]
+            f.write("constraint bool_clause([%s], [%s]);\n"
+                    % (", ".join("x[%d]" % v for v in pos),
+                       ", ".join("x[%d]" % v for v in neg)))
+        for coefs, vs, rhs, rel in rows:
+            f.write("constraint bool_lin_%s([%s], [%s], %d);\n"
+                    % (rel, ", ".join(str(c) for c in coefs),
+                       ", ".join("x[%d]" % (v + 1) for v in vs), rhs))
+        f.write("solve satisfy;\n")
+
+
 def rand3sat(n, ratio, rng):
     cl = []
     for _ in range(int(n * ratio)):
@@ -179,20 +253,28 @@ def measure_floor(solver, tmo):
 
 
 def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1, extra=(),
-          want_models=None):
+          want_models=None, want_verdict=None, prepared=None, ncls=None):
     """One row.  `want_models` turns the row into an `-a` enumeration case: the
     printed solution count is the oracle (k! for satisfiable pigeonhole), so a
     model that is lost or reported twice fails the run even though every
     individual verdict would look fine."""
-    write_fzn(cl, nv, "/tmp/sat_gap_%s.fzn" % name, output=want_models is not None)
     path = "/tmp/sat_gap_%s.fzn" % name
+    if prepared is not None:            # the caller wrote a non-clause model
+        prepared(path)
+        len_cl = ncls if ncls is not None else 0
+    else:
+        write_fzn(cl, nv, path, output=want_models is not None)
+        len_cl = len(cl)
     dt, verdict, nodes, models = run_psolve(solver, path, tmo, repeat, extra)
     cdcl = bool(getattr(run_psolve, "cdcl", False))
-    row = {"name": name, "vars": nv, "cls": len(cl),
+    row = {"name": name, "vars": nv, "cls": len_cl,
            "ps": dt, "pv": verdict, "pn": nodes, "cdcl": cdcl, "pm": models}
     if want_models is not None:
         row["want_models"] = want_models
         row["bad_models"] = (models != want_models)
+    if want_verdict is not None:        # instance built to a known verdict
+        row["want_verdict"] = want_verdict
+        row["bad_verdict"] = (verdict != want_verdict)
     if Cadical153 is not None and want_models is None:
         try:
             d2, v2, dec = run_pysat(Cadical153, cl, tmo)
@@ -209,7 +291,7 @@ def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1, extra=(),
     # streaming output so a long run is readable
     p = ("timeout" if row["ps"] is None else "%.1fms" % (row["ps"] * 1000))
     line = "%-16s vars=%4d cls=%5d  psolve=%10s %-7s nodes=%-8s" % (
-        name, nv, len(cl), p, row["pv"],
+        name, nv, len_cl, p, row["pv"],
         "-" if row["pn"] is None else row["pn"])
     if want_models is not None:
         line += "  models=%-6d want=%d%s" % (models, want_models,
@@ -263,6 +345,22 @@ def main():
         cl, nv = php_sat(n)
         bench(solver, "php_sat%d_all" % n, cl, nv, a.timeout, rows, floor, a.repeat,
               extra=("-a",), want_models=math.factorial(n))
+    # weighted 0/1 rows (`bool_lin_*`): the vocabulary MiniZinc uses for `sum`
+    # over Booleans.  Planted so the verdict is known by construction, and with
+    # the lane marker required, so a silent decline to CP fails the run here.
+    mcl, mrows = mixed_instance(100, 400, 10, 20261125)
+    bench(solver, "mix_clause_lin", mcl, 100, a.timeout, rows, floor, a.repeat,
+          want_verdict="SAT",
+          prepared=lambda path: write_mixed_fzn(mcl, mrows, 100, path),
+          ncls=len(mcl) + len(mrows))
+    for nv, nrows, eq, unsat in ((50, 25, False, False), (100, 40, True, False),
+                                 (50, 25, False, True)):
+        inst = lin_instance(nv, 424242 + nv + nrows, nrows, eq=eq, unsat=unsat)
+        nm = "lin%s%d_%d" % ("_unsat" if unsat else ("_eq" if eq else ""), nv, nrows)
+        bench(solver, nm, None, nv, a.timeout, rows, floor, a.repeat,
+              want_verdict="UNSAT" if unsat else "SAT",
+              prepared=lambda path, inst=inst, nv=nv: write_lin_fzn(inst, nv, path),
+              ncls=len(inst))
     if a.big:
         for n in (10,):
             cl, nv = php_clauses(n)
@@ -281,14 +379,19 @@ def main():
     # and an `-a` row whose count is off is a soundness bug, not a slow run
     fallback = [r["name"] for r in rows if r.get("ps") and not r.get("cdcl")]
     counting = [r["name"] for r in rows if r.get("bad_models")]
+    misverdict = [r["name"] for r in rows if r.get("bad_verdict")]
     if fallback:
         print("\nsat_gap_bench: FALLBACK LANE answered: %s" % ", ".join(fallback))
     if counting:
         print("\nsat_gap_bench: enumeration count wrong: %s" % ", ".join(counting))
-    print("\nsat_gap_bench: %d instances, %d verdict mismatches, %d timeouts, %d UNKNOWN, "
-          "%d fallback rows, %d bad enumerations"
-          % (len(rows), len(bad), len(timeouts), len(unknown), len(fallback), len(counting)))
-    return 1 if (bad or fallback or counting) else 0
+    if misverdict:
+        print("\nsat_gap_bench: verdict wrong for a planted instance: %s"
+              % ", ".join(misverdict))
+    print("\nsat_gap_bench: %d instances, %d verdict mismatches, %d planted wrong, "
+          "%d timeouts, %d UNKNOWN, %d fallback rows, %d bad enumerations"
+          % (len(rows), len(bad), len(misverdict), len(timeouts), len(unknown),
+             len(fallback), len(counting)))
+    return 1 if (bad or fallback or counting or misverdict) else 0
 
 
 if __name__ == "__main__":

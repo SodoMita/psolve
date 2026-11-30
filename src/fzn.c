@@ -6193,11 +6193,16 @@ static void fz_solution_cb(const double *x, double obj, void *user_data)
 /* A Boolean operand: a constant 0/1, or a literal as +-(var+1). */
 typedef struct { int is_const; int c; int lit; } SatOperand;
 
-/* The clause set being built, before it is handed to the core. */
-typedef struct { int **cls; int *cln; int ncl, cap; int unsat; } SatCnf;
+/* The clause set being built, before it is handed to the core.  `nvar` is the
+   highest variable index any clause mentions: the linear rows (docs/SAT_GAP.md
+   §11.1b) add
+   fresh auxiliary variables on top of the model's own, and the core has to be
+   created wide enough to hold them.  (sat_add_clause drops out-of-range
+   literals, which would silently weaken an encoded row instead of failing.) */
+typedef struct { int **cls; int *cln; int ncl, cap; int unsat; int nvar; } SatCnf;
 
 static void satc_init(SatCnf*cnf){ cnf->cls=NULL; cnf->cln=NULL; cnf->ncl=0;
-    cnf->cap=64; cnf->unsat=0;
+    cnf->cap=64; cnf->unsat=0; cnf->nvar=0;
     cnf->cls=(int**)psolve_malloc((size_t)cnf->cap*sizeof(int*));
     cnf->cln=(int*)psolve_malloc((size_t)cnf->cap*sizeof(int)); }
 static void satc_free(SatCnf*cnf){ for(int i=0;i<cnf->ncl;i++)psolve_free(cnf->cls[i]);
@@ -6212,6 +6217,10 @@ static void satc_add(SatCnf*cnf,const int*lits,int n){
     int *copy=(int*)psolve_malloc((size_t)n*sizeof(int));
     memcpy(copy,lits,(size_t)n*sizeof(int));
     cnf->cls[cnf->ncl]=copy; cnf->cln[cnf->ncl]=n; cnf->ncl++;
+    for(int i=0;i<n;i++){
+        int v=lits[i]>0?lits[i]:-lits[i];
+        if(v>cnf->nvar)cnf->nvar=v;
+    }
 }
 
 /* Forbid the assignment ops[i] == vals[i] for all i.  The clause is the
@@ -6277,6 +6286,246 @@ static int fz_satc_neg_rel(int rel){                 /* the negated relation */
                  case 4: return 3; default: return 2; }
 }
 
+/* ---------------------------------------------------------------- linear rows */
+
+/* `bool_lin_*` and `int_lin_*` over Boolean variables are one weighted row
+   `sum(coef_j * x_j) REL rhs`.  The lane encodes the row as a sequential
+   counter over thresholds: S[i][t] <-> "the first i terms sum to at most t",
+   one layer per term, so a row over n variables with right-hand side k costs
+   n*(k+1) auxiliary variables and up to six clauses each.  Every relation is
+   one or two such rows -- `>= k` is `<= total-k` over the negated literals, and
+   `!= k` is `<= k-1` or `>= k+1` selected by one fresh variable -- while the
+   reified and half-reified forms are the same rows under a guard literal.
+   Anything that is not exactly integral, or whose row would exceed the
+   auxiliary-variable caps, declines and keeps the CP engine. */
+
+#define SATC_LINAUX 20000        /* auxiliary variables one row may introduce */
+#define SATC_LINVAR 200000       /* auxiliary variables one model may add */
+
+/* One normalized term: `w` copies of the literal `lit` (w >= 1). */
+typedef struct { long long w; int lit; } SatLinTerm;
+
+/* rel codes (the CP ones): 0 ==, 1 <=, 2 >=, 3 <, 4 >, 5 !=  */
+static int fz_satc_lin_neg(int rel){
+    switch(rel){ case 0: return 5; case 1: return 4; case 2: return 3;
+                 case 3: return 2; case 4: return 1; default: return 0; }
+}
+
+/* name -> (relation, mode); mode 0 plain, 1 reified (r <-> row), 2 implied
+   (r -> row).  An explicit table: no prefix matching, so a predicate this lane
+   has not implemented keeps the CP/LP lanes. */
+static int fz_satc_lin_code(const char*p,int*rel,int*mode){
+    static const struct { const char*name; int rel, mode; } tab[]={
+        {"bool_lin_eq",0,0},{"bool_lin_le",1,0},{"bool_lin_ge",2,0},
+        {"bool_lin_lt",3,0},{"bool_lin_gt",4,0},{"bool_lin_ne",5,0},
+        {"bool_lin_eq_reif",0,1},{"bool_lin_le_reif",1,1},{"bool_lin_ge_reif",2,1},
+        {"bool_lin_lt_reif",3,1},{"bool_lin_gt_reif",4,1},{"bool_lin_ne_reif",5,1},
+        {"bool_lin_eq_imp",0,2},{"bool_lin_le_imp",1,2},{"bool_lin_ge_imp",2,2},
+        {"bool_lin_lt_imp",3,2},{"bool_lin_gt_imp",4,2},{"bool_lin_ne_imp",5,2},
+        {"int_lin_eq",0,0},{"int_lin_le",1,0},{"int_lin_ge",2,0},
+        {"int_lin_lt",3,0},{"int_lin_gt",4,0},{"int_lin_ne",5,0},
+        {"int_lin_eq_reif",0,1},{"int_lin_le_reif",1,1},{"int_lin_ge_reif",2,1},
+        {"int_lin_lt_reif",3,1},{"int_lin_gt_reif",4,1},{"int_lin_ne_reif",5,1},
+        {"int_lin_eq_imp",0,2},{"int_lin_le_imp",1,2},{"int_lin_ge_imp",2,2},
+        {"int_lin_lt_imp",3,2},{"int_lin_gt_imp",4,2},{"int_lin_ne_imp",5,2},
+        {NULL,0,0} };
+    for(int i=0;tab[i].name;i++)
+        if(!strcmp(p,tab[i].name)){ *rel=tab[i].rel; *mode=tab[i].mode; return 1; }
+    return 0;
+}
+
+static int satc_new_var(SatCnf*cnf){
+    cnf->nvar++;
+    return cnf->nvar;                       /* the new variable's positive literal */
+}
+
+static long long satc_gcd(long long a,long long b){
+    if(a<0)a=-a;
+    if(b<0)b=-b;
+    while(b){ long long t=a%b; a=b; b=t; }
+    return a;
+}
+
+/* Assert `sum(w_i * l_i) <= k` (over the negated literals when `negate`), and
+   only when every guard literal is true.  Returns 0, or -1 when the row is too
+   large to encode. */
+static int satc_lin_le(SatCnf*cnf,const SatLinTerm*t,int nt,long long k,
+                       const int*guard,int ng,int negate)
+{
+    long long total=0;
+    for(int i=0;i<nt;i++) total+=t[i].w;
+    if(k>=total) return 0;                       /* always true: no clauses */
+    if(k<0){                                     /* always false */
+        int lits[2]; int n=0;
+        for(int i=0;i<ng;i++) lits[n++]=-guard[i];
+        satc_add(cnf,lits,n);                    /* n==0 marks the model UNSAT */
+        return 0;
+    }
+    /* Divide the row by the gcd of its weights and its bound: the sum of the
+       left-hand side is a multiple of it, so `sum <= k` and `sum/g <= k/g`
+       agree, and the threshold layer shrinks by the same factor (a row with
+       coefficients 1000 and bound 1000 becomes a 1-bound cardinality row). */
+    long long g=k;
+    for(int i=0;i<nt;i++) g=satc_gcd(g,t[i].w);
+    if(g<1) g=1;
+    long long kk=k/g;
+    if((double)(nt+1)*(double)(kk+1)>(double)SATC_LINAUX) return -1;
+    if((long long)cnf->nvar+(nt+1)*(kk+1)>(long long)SATC_LINVAR) return -1;
+    int K=(int)kk;
+    int *w=(int*)psolve_malloc((size_t)(nt?nt:1)*sizeof(int));
+    for(int i=0;i<nt;i++){
+        long long wi=t[i].w/g;
+        w[i]=(wi>(long long)(K+1))?(K+1):(int)wi;   /* a weight above K is "enough" */
+    }
+    int *prev=(int*)psolve_malloc((size_t)(K+1)*sizeof(int));
+    int *cur=(int*)psolve_malloc((size_t)(K+1)*sizeof(int));
+    for(int th=0;th<=K;th++){                    /* S[0][t] = true */
+        prev[th]=satc_new_var(cnf);
+        int unit[1]; unit[0]=prev[th];
+        satc_add(cnf,unit,1);
+    }
+    for(int i=0;i<nt;i++){
+        int li=negate?-t[i].lit:t[i].lit;
+        for(int th=0;th<=K;th++){
+            int S=satc_new_var(cnf);
+            cur[th]=S;
+            int Q=th>=w[i]?prev[th-w[i]]:0;      /* 0: "sum of first i-1 <= t-w" is false */
+            int cl[3];
+            /* (l_i is false and S[i-1][t]) -> S[i][t] */
+            cl[0]=li; cl[1]=-prev[th]; cl[2]=S; satc_add(cnf,cl,3);
+            /* (l_i is true and S[i-1][t-w]) -> S[i][t]; with t < w the
+               antecedent is false whatever the prefix does, so no clause */
+            if(Q){ cl[0]=-li; cl[1]=-Q; cl[2]=S; satc_add(cnf,cl,3); }
+            /* S[i][t] -> (l_i is false or S[i-1][t-w]) */
+            if(Q){ cl[0]=-S; cl[1]=-li; cl[2]=Q; satc_add(cnf,cl,3); }
+            else { cl[0]=-S; cl[1]=-li; satc_add(cnf,cl,2); }
+            /* S[i][t] -> (S[i-1][t] or l_i is true) */
+            cl[0]=-S; cl[1]=prev[th]; cl[2]=li; satc_add(cnf,cl,3);
+            /* S[i][t] -> (S[i-1][t] or S[i-1][t-w]) */
+            if(Q){ cl[0]=-S; cl[1]=prev[th]; cl[2]=Q; satc_add(cnf,cl,3); }
+            else { cl[0]=-S; cl[1]=prev[th]; satc_add(cnf,cl,2); }
+        }
+        memcpy(prev,cur,(size_t)(K+1)*sizeof(int));
+    }
+    int cl[3]; int n=0;
+    for(int i=0;i<ng;i++) cl[n++]=-guard[i];
+    cl[n++]=prev[K];
+    satc_add(cnf,cl,n);
+    psolve_free(prev); psolve_free(cur); psolve_free(w);
+    return 0;
+}
+
+/* One `<=` under up to two guard literals. */
+static int satc_lin_g(SatCnf*cnf,const SatLinTerm*t,int nt,long long k,
+                      int g0,int g1,int negate)
+{
+    int gl[2]={0,0}; int ng=0;
+    if(g0) gl[ng++]=g0;
+    if(g1) gl[ng++]=g1;
+    return satc_lin_le(cnf,t,nt,k,gl,ng,negate);
+}
+
+/* Emit one relation (`sense` > 0) or its negation (`sense` < 0) on the row
+   `sum(w*l) REL K`, with `g0` as an optional guard literal.  `T` is the sum of
+   the weights, so `sum >= k` is `sum of the negated literals <= T-k`. */
+static int satc_lin_dirs(SatCnf*cnf,const SatLinTerm*t,int nt,long long T,
+                         long long K,int rel,int sense,int g0)
+{
+    int rc;
+    if(sense>0){
+        switch(rel){
+        case 0: if((rc=satc_lin_g(cnf,t,nt,K,g0,0,0))) return rc;
+                return satc_lin_g(cnf,t,nt,T-K,g0,0,1);
+        case 1: return satc_lin_g(cnf,t,nt,K,g0,0,0);
+        case 2: return satc_lin_g(cnf,t,nt,T-K,g0,0,1);
+        case 3: return satc_lin_g(cnf,t,nt,K-1,g0,0,0);
+        case 4: return satc_lin_g(cnf,t,nt,T-(K+1),g0,0,1);
+        default:{ int sel=satc_new_var(cnf);      /* != k: <= k-1, or >= k+1 */
+                  if((rc=satc_lin_g(cnf,t,nt,K-1,g0,sel,0))) return rc;
+                  return satc_lin_g(cnf,t,nt,T-(K+1),g0,-sel,1); }
+        }
+    }
+    switch(rel){
+    case 0:{ int sel=satc_new_var(cnf);           /* not == k: <= k-1, or >= k+1 */
+             if((rc=satc_lin_g(cnf,t,nt,K-1,g0,sel,0))) return rc;
+             return satc_lin_g(cnf,t,nt,T-(K+1),g0,-sel,1); }
+    case 1: return satc_lin_g(cnf,t,nt,T-(K+1),g0,0,1);   /* not <= k  ->  >= k+1 */
+    case 2: return satc_lin_g(cnf,t,nt,K-1,g0,0,0);       /* not >= k  ->  <= k-1 */
+    case 3: return satc_lin_g(cnf,t,nt,T-K,g0,0,1);       /* not < k   ->  >= k   */
+    case 4: return satc_lin_g(cnf,t,nt,K,g0,0,0);         /* not > k   ->  <= k   */
+    default: if((rc=satc_lin_g(cnf,t,nt,K,g0,0,0))) return rc;
+             return satc_lin_g(cnf,t,nt,T-K,g0,0,1);      /* not != k  ->  == k   */
+    }
+}
+
+/* Encode `sum(coef[j] * x[vars[j]]) REL rhs`.  `rlit` is the reification
+   literal (0 when there is none); `rmode` is 0 plain, 1 reified, 2 implied.
+   Returns 0, or -1 to decline (row too large). */
+static int satc_lin_row(SatCnf*cnf,const int*vars,const long long*coef,int n,
+                        long long rhs,int rel,int rlit,int rmode)
+{
+    SatLinTerm *t=(SatLinTerm*)psolve_malloc((size_t)(n?n:1)*sizeof(SatLinTerm));
+    int nt=0; long long K=rhs, T=0;
+    for(int j=0;j<n;j++){
+        long long a=coef[j];
+        if(a==0) continue;
+        /* a negative coefficient is the complement of a positive one on the
+           negated literal: a*x = a + |a|*(1-x) */
+        if(a>0){ t[nt].w=a; t[nt].lit=vars[j]+1; }
+        else   { K+=-a; t[nt].w=-a; t[nt].lit=-(vars[j]+1); }
+        T+=t[nt].w; nt++;
+    }
+    int rc;
+    if(rmode==1){                                /* r <-> row: both directions */
+        if((rc=satc_lin_dirs(cnf,t,nt,T,K,rel,1,rlit))) { psolve_free(t); return rc; }
+        rc=satc_lin_dirs(cnf,t,nt,T,K,rel,-1,-rlit);
+    } else {                                     /* plain, or r -> row */
+        rc=satc_lin_dirs(cnf,t,nt,T,K,rel,1,rmode==2?rlit:0);
+    }
+    psolve_free(t);
+    return rc;
+}
+
+/* Parse the `as bs c` prefix of a linear row into integer coefficients over
+   `x[vars[j]]`: the row is `sum(coef[j]*x[vars[j]]) REL rhs`.  Returns 0 on
+   success (the caller frees), -1 to decline (not exactly integral). */
+static int satc_lin_parse(FZModel*m,const char*as,const char*bs,const char*c,
+                          int**vars,long long**coef,int*n,long long*rhs)
+{
+    Lin*co=NULL; int nco=0;
+    Lin*pb=NULL; int npb=0;
+    Lin d; memset(&d,0,sizeof(d));
+    Lin L; memset(&L,0,sizeof(L));
+    int rc=-1, bad=0;
+    *vars=NULL; *coef=NULL; *n=0; *rhs=0;
+    if(parse_array(m,as,&co,&nco)!=0) goto done;
+    if(parse_array(m,bs,&pb,&npb)!=0) goto done;
+    if(parse_lin(m,c,&d)!=0) goto done;
+    if(nco!=npb) goto done;
+    for(int i=0;i<nco&&!bad;i++){
+        if(co[i].n!=0||!isfinite(co[i].constant)){ bad=1; break; }
+        lin_into(&L,&pb[i],co[i].constant);
+    }
+    if(bad) goto done;
+    lin_into(&L,&d,-1.0);                        /* sum - c REL 0, i.e. REL rhs */
+    if(!cp_lin_is_exact(&L)) goto done;
+    *vars=(int*)psolve_malloc((size_t)(L.n?L.n:1)*sizeof(int));
+    *coef=(long long*)psolve_malloc((size_t)(L.n?L.n:1)*sizeof(long long));
+    for(int i=0;i<L.n;i++){
+        (*vars)[i]=L.idx[i];
+        (*coef)[i]=(long long)llround(L.coef[i]);
+    }
+    *n=L.n;
+    *rhs=-(long long)llround(L.constant);
+    rc=0;
+done:
+    if(co)free_lins(co,nco);
+    if(pb)free_lins(pb,npb);
+    lin_free(&d);
+    lin_free(&L);
+    return rc;
+}
+
 /* An array argument can be written as the empty literal `[]` (MiniZinc does
    emit it, e.g. `bool_clause_reif([x], [], b)`); parse_array() rejects that
    shape, so the lane recognizes it directly instead of declining the model. */
@@ -6296,6 +6545,8 @@ static int fz_satc_pred(const char*p){
         "bool_clause","bool_clause_reif","bool_not","bool_and","bool_or","bool_xor",
         "array_bool_and","array_bool_or","array_bool_xor",NULL };
     for(int i=0;ok[i];i++) if(!strcmp(p,ok[i])) return 1;
+    int rel,mode;
+    if(fz_satc_lin_code(p,&rel,&mode)) return 1;
     return fz_satc_rel_code(p)>=0;
 }
 
@@ -6347,9 +6598,36 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
 
     /* ---- build the clause set ------------------------------------- */
     SatCnf cnf; satc_init(&cnf);
+    cnf.nvar=m->nvars;              /* auxiliary variables start above the model's */
     int fail=0;
     for(FZConstr*c=m->constr;c&&!fail&&!cnf.unsat;c=c->next){
         const char*p=c->pred;
+        int lrel=0,lmode=0;
+        if(fz_satc_lin_code(p,&lrel,&lmode)){            /* bool_lin_* / int_lin_* */
+            int*vs=NULL; long long*cf=NULL; int nv=0; long long rhs=0;
+            if(c->nargs<(lmode?4:3)){fail=1;break;}
+            if(satc_lin_parse((FZModel*)m,c->args[0],c->args[1],c->args[2],
+                              &vs,&cf,&nv,&rhs)!=0){fail=1;break;}
+            int rlit=0;
+            if(lmode){                                   /* trailing reif/imp Boolean */
+                SatOperand rop;
+                if(satc_operand((FZModel*)m,c->args[3],&rop)!=0){
+                    psolve_free(vs);psolve_free(cf);fail=1;break;
+                }
+                if(rop.is_const){                        /* r is constant: fold it */
+                    if(!rop.c){
+                        /* false -> row is vacuous; false <-> row is not row */
+                        if(lmode==2){ psolve_free(vs);psolve_free(cf);continue; }
+                        lrel=fz_satc_lin_neg(lrel);
+                    }
+                    lmode=0;
+                } else rlit=rop.lit;
+            }
+            int rc=satc_lin_row(&cnf,vs,cf,nv,rhs,lrel,rlit,lmode);
+            psolve_free(vs);psolve_free(cf);
+            if(rc!=0){fail=1;break;}                     /* row too large: decline */
+            continue;
+        }
         if(fz_satc_rel_code(p)>=0){                      /* x R y  /  x R y <-> b */
             int rel=fz_satc_rel_code(p);
             SatOperand a,b,bb;
@@ -6503,7 +6781,9 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     if(fail){ satc_free(&cnf); return 0; }
 
     /* ---- solve ---------------------------------------------------- */
-    SatSolver *sat=sat_new(m->nvars);
+    /* wide enough for the model's variables *and* any auxiliary variable an
+       encoding introduced (only the linear rows do) */
+    SatSolver *sat=sat_new(cnf.nvar>m->nvars?cnf.nvar:m->nvars);
     for(int i=0;i<cnf.ncl;i++)sat_add_clause(sat,cnf.cls[i],cnf.cln[i]);
 
     if(sol->all_solutions){

@@ -10,12 +10,17 @@ share no code with it:
   * pigeonhole, unsatisfiable by counting, for sizes brute force cannot reach,
   * satisfiable pigeonhole, where every model must be a permutation,
   * random connectives (bool_eq/ne/le/lt/ge/gt and their _reif forms,
-    bool_not/and/or/xor, array_bool_and/or/xor, bool_clause_reif) mixed into
-    one formula and evaluated against a truth table,
+    bool_not/and/or/xor, array_bool_and/or/xor, bool_clause_reif, and the
+    bool_lin_*/int_lin_* rows) mixed into one formula and evaluated against a
+    truth table,
   * `-a` enumeration through the CDCL lane: the enumerated set must equal the
     brute-force set (or the combinatorial/pigeonhole oracle), each model must be
     printed exactly once, and the lane marker must show CDCL did the work, so
-    the printed solution set cannot depend on which lane answered.
+    the printed solution set cannot depend on which lane answered,
+  * a cross-lane differential: the same model with a dummy non-Boolean
+    declaration (which the CDCL lane declines) must enumerate the same solution
+    set on the CP engine -- a reference lane that shares no encoding code with
+    the bit under test.
 
     python3 tools/fzn_sat_verify.py [N] [SEED] [-v]
 
@@ -201,6 +206,96 @@ def case_enumeration(cl, nvars, tmp, name, verbose=False, expect=None, naux=0):
     return bad
 
 
+def case_enum_formula(lines, evals, nvars, tmp, name, verbose=False):
+    """`-a` over a non-clause model (the linear rows introduce auxiliary
+    variables, which the blocking clause must not depend on): the printed set
+    must equal the truth table's model set, each model once, from the CDCL
+    lane."""
+    path = os.path.join(tmp, name + ".fzn")
+    with open(path, "w") as f:
+        f.write("array [1..%d] of var bool: x :: output_array([1..%d]);\n" % (nvars, nvars))
+        for line in lines:
+            f.write(line + "\n")
+        f.write("solve satisfy;\n")
+    verdict, sols = run(path, extra=("-a",))
+    want = {m for m in itertools.product((0, 1), repeat=nvars)
+            if all(e(m) for e in evals)}
+    got = set(sols)
+    bad = None
+    if not run.cdcl:
+        bad = "the CDCL lane declined -a (the solution set came from a fallback lane)"
+    elif not want and verdict != "UNSAT":
+        bad = "-a found %d solutions for an unsatisfiable model" % len(got)
+    elif len(sols) != len(got):
+        bad = "duplicate models printed (%d prints, %d distinct)" % (len(sols), len(got))
+    elif got != want:
+        bad = "enumeration mismatch (missing %d, extra %d)" % (
+            len(want - got), len(got - want))
+    if verbose:
+        print("  [%s -a] %d solutions%s" % (name, len(got), "" if not bad else " -> " + bad))
+    return bad
+
+
+# A non-Boolean declaration the CDCL lane declines on purpose.  It takes no part
+# in the model (its domain is the single value 0, and it is not an output array),
+# so it turns the same model into a CP-engine model -- which is what makes the
+# cross-lane differential below possible inside one binary.
+_DUMMY = "var 0..0: z;"
+
+
+def case_diff_lanes(lines, evals, nvars, tmp, name, verbose=False):
+    """The same model answered by both lanes: `-a` must print the same solution
+    set with and without `_DUMMY`.  The CP engine shares no encoding code with
+    the CDCL lane, so this catches an encoding bug at sizes where a truth table
+    is too expensive to enumerate; the lane markers are checked in both
+    directions, so a model that quietly stops reaching the CDCL lane fails."""
+    def write(path, dummy):
+        with open(path, "w") as f:
+            f.write("array [1..%d] of var bool: x :: output_array([1..%d]);\n" % (nvars, nvars))
+            if dummy:
+                f.write(_DUMMY + "\n")
+            for line in lines:
+                f.write(line + "\n")
+            f.write("solve satisfy;\n")
+
+    pa = os.path.join(tmp, name + "_cdcl.fzn")
+    pb = os.path.join(tmp, name + "_cp.fzn")
+    write(pa, False)
+    write(pb, True)
+    va, sa = run(pa, extra=("-a",))
+    cdcl_a = run.cdcl
+    vb, sb = run(pb, extra=("-a",))
+    cdcl_b = run.cdcl
+    bad = None
+    if not cdcl_a:
+        bad = "the CDCL lane declined -a (the reference set came from a fallback lane)"
+    elif cdcl_b:
+        bad = "%s did not push the model to the CP engine" % _DUMMY
+    elif vb == "UNKNOWN":
+        # the reference lane gave up (that happens on models it cannot refute in
+        # its node budget), so fall back to the truth table for this case
+        want = {m for m in itertools.product((0, 1), repeat=nvars)
+                if all(e(m) for e in evals)}
+        if va == "UNSAT" and want:
+            bad = "CDCL says UNSAT, the truth table has %d models" % len(want)
+        elif va == "SAT" and not want:
+            bad = "CDCL says SAT, the truth table has no models"
+        elif set(sa) != want:
+            bad = "enumeration mismatch against the truth table (missing %d, extra %d)" % (
+                len(want - set(sa)), len(set(sa) - want))
+    elif va != vb:
+        bad = "verdict %s != %s across lanes" % (va, vb)
+    elif set(sa) != set(sb):
+        bad = "solution sets differ across lanes (CDCL only %d, CP only %d)" % (
+            len(set(sa) - set(sb)), len(set(sb) - set(sa)))
+    elif len(sa) != len(set(sa)):
+        bad = "duplicate models printed (%d prints, %d distinct)" % (len(sa), len(set(sa)))
+    if verbose:
+        print("  [%s diff] %d solutions both lanes%s"
+              % (name, len(set(sa)), "" if not bad else " -> " + bad))
+    return bad
+
+
 def php_sat_models(n):
     """Every model of php_sat(n) is a permutation of the n columns."""
     p = [[i * n + j + 1 for j in range(n)] for i in range(n)]
@@ -239,7 +334,8 @@ _REL = {"bool_eq": lambda a, b: a == b,
 def connective_formula(rng, nvars, ncon):
     lines, evals = [], []
     for _ in range(ncon):
-        kind = rng.choice(["rel", "reif", "not", "conn", "array", "clause_reif"])
+        kind = rng.choice(["rel", "reif", "not", "conn", "array", "clause_reif",
+                           "lin", "lin_reif"])
         if kind == "rel":
             name = rng.choice(list(_REL))
             ta, ga = _lit(rng, nvars)
@@ -283,6 +379,28 @@ def connective_formula(rng, nvars, ncon):
                 red = (lambda vs: int(all(vs))) if name == "array_bool_and" else (lambda vs: int(any(vs)))
                 evals.append(lambda m, gs=[g for _, g in items], gb=gb, red=red:
                              gb(m) == red([g(m) for g in gs]))
+        elif kind in ("lin", "lin_reif"):
+            k = rng.randrange(1, 4)
+            coefs = [rng.choice([-2, -1, 0, 1, 2, 3]) for _ in range(k)]
+            if not any(coefs):
+                coefs[0] = 1
+            ops = [rng.choice(["x[%d]" % (v + 1) for v in range(nvars)]
+                              + ["true", "false"]) for _ in range(k)]
+            rhs = rng.choice(["x[%d]" % (rng.randrange(nvars) + 1), "0", "1", "2"])
+            rel = rng.choice(list(_LIN_REL))
+            f = _LIN_REL[rel]
+            row = (lambda m, coefs=coefs, ops=ops: sum(c * _val(o, m) for c, o in zip(coefs, ops)))
+            if kind == "lin":
+                lines.append("constraint %s_lin_%s([%s], [%s], %s);"
+                             % (rng.choice(["bool", "int"]), rel,
+                                ", ".join(str(c) for c in coefs), ", ".join(ops), rhs))
+                evals.append(lambda m, f=f, row=row, rhs=rhs: f(row(m), _val(rhs, m)))
+            else:
+                tb, gb = _lit(rng, nvars)
+                lines.append("constraint bool_lin_%s_reif([%s], [%s], %s, %s);"
+                             % (rel, ", ".join(str(c) for c in coefs), ", ".join(ops), rhs, tb))
+                evals.append(lambda m, f=f, row=row, rhs=rhs, gb=gb:
+                             gb(m) == int(f(row(m), _val(rhs, m))))
         else:                                       # bool_clause_reif
             pos = [rng.randrange(nvars) for _ in range(rng.randrange(0, 3))]
             neg = [rng.randrange(nvars) for _ in range(rng.randrange(0, 3))]
@@ -340,6 +458,65 @@ _CONSTS = {"true": 1, "false": 0}
 
 def _oval(expr, m):
     return _CONSTS[expr] if expr in _CONSTS else m[int(expr[2:-1]) - 1]
+
+
+def _val(expr, m):
+    """An operand of a linear row: a variable, a Boolean constant or an integer."""
+    if expr.lstrip("-").isdigit():
+        return int(expr)
+    return _oval(expr, m)
+
+
+_LIN_REL = {"eq": lambda a, b: a == b, "le": lambda a, b: a <= b,
+            "ge": lambda a, b: a >= b, "lt": lambda a, b: a < b,
+            "gt": lambda a, b: a > b, "ne": lambda a, b: a != b}
+
+
+def lin_sweep_cases():
+    """`bool_lin_*` / `int_lin_*` rows: every relation, plain/reified/implied,
+    over a spread of coefficient shapes (positive, negative, zero, repeated,
+    column-shaped), operand shapes (variables, constants) and right-hand sides
+    (a variable, 0, 1, 2).  Every case is a one-constraint model whose truth
+    table is computed here from the FZN arguments.  `int_lin_*` is included
+    because the lane treats it as the same row whenever every variable is
+    Boolean."""
+    shapes = [
+        ([1], ["x[1]"]),
+        ([1, 1], ["x[1]", "x[2]"]),
+        ([2, -1], ["x[1]", "x[2]"]),
+        ([0, 1], ["x[1]", "x[2]"]),
+        ([-1, -2], ["x[1]", "x[2]"]),
+        ([1, -1, 1], ["x[1]", "x[2]", "x[3]"]),
+        ([1, 2], ["x[1]", "false"]),
+        ([3, -1], ["true", "x[2]"]),
+    ]
+    cases = []
+    for coefs, ops in shapes:
+        txt_coefs = ", ".join(str(c) for c in coefs)
+        txt_ops = ", ".join(ops)
+
+        def row(m, coefs=coefs, ops=ops, expr=None):
+            return sum(c * _val(o, m) for c, o in zip(coefs, ops))
+
+        for rhs in ("x[3]", "0", "1", "2"):
+            for rel, f in _LIN_REL.items():
+                ev = (lambda m, f=f, row=row, rhs=rhs:
+                      int(f(row(m), _val(rhs, m))))
+                for pred in ("bool_lin_", "int_lin_"):
+                    cases.append(("constraint %s%s([%s], [%s], %s);"
+                                  % (pred, rel, txt_coefs, txt_ops, rhs), ev))
+        # reified and implied forms, over a variable / true / false selector
+        for rel, f in _LIN_REL.items():
+            for r in ("x[3]", "true", "false"):
+                ev_r = (lambda m, f=f, row=row, r=r:
+                        int(_val(r, m) == int(f(row(m), _val("x[3]", m)))))
+                ev_i = (lambda m, f=f, row=row, r=r:
+                        int(_val(r, m) == 0 or f(row(m), _val("x[3]", m))))
+                cases.append(("constraint bool_lin_%s_reif([%s], [%s], x[3], %s);"
+                              % (rel, txt_coefs, txt_ops, r), ev_r))
+                cases.append(("constraint bool_lin_%s_imp([%s], [%s], x[3], %s);"
+                              % (rel, txt_coefs, txt_ops, r), ev_i))
+    return cases
 
 
 def systematic_cases():
@@ -446,6 +623,14 @@ def main():
                 bad_list.append(("conn%d" % i, bad))
             else:
                 ok += 1
+        # systematic sweep: every linear-row shape of every relation and mode
+        for i, (txt, fn) in enumerate(lin_sweep_cases()):
+            bad = case_formula([txt], [fn], 3, tmp, "lin_sweep%d" % i, verbose=False)
+            if bad:
+                wrong += 1
+                bad_list.append(("lin_sweep[%s]" % txt, bad))
+            else:
+                ok += 1
         # systematic sweep: every operand shape of every connective
         for i, (txt, fn) in enumerate(systematic_cases()):
             bad = case_formula([txt], [fn], 3, tmp, "sweep%d" % i, verbose=False)
@@ -490,6 +675,38 @@ def main():
             enum_cases.append(("php_enum%d" % k, cl, nv, php_sat_models(k), 0))
         # aux variables outside the output array: two models, one printed tuple
         enum_cases.append(("enum_proj", [[1, 2, 3], [-1, -2]], 3, None, 2))
+        # cross-lane differential: the same models answered by the CP engine,
+        # which shares no encoding code with the CDCL lane
+        for i in range(6):
+            nv = rng.choice([8, 9, 10])
+            dlines, devals = connective_formula(rng, nv, rng.randrange(1, 4))
+            bad = case_diff_lanes(dlines, devals, nv, tmp, "diff%d" % i, verbose=verbose)
+            if bad:
+                wrong += 1
+                bad_list.append(("diff%d" % i, bad))
+            else:
+                ok += 1
+        # `-a` over models the lane encodes with auxiliary variables: the
+        # blocking clause only covers the model's own variables, so a solution
+        # must still be printed exactly once
+        lin_enum = [
+            ("enum_lin_card", ["constraint bool_lin_le([1, 1, 1, 1], [x[1], x[2], x[3], x[4]], 2);"],
+             [lambda m: int(sum(m) <= 2)], 4),
+            ("enum_lin_wsum", ["constraint bool_lin_eq([1, 2, 4], [x[1], x[2], x[3]], 5);"],
+             [lambda m: int(m[0] + 2 * m[1] + 4 * m[2] == 5)], 3),
+            ("enum_lin_reif",
+             ["constraint bool_lin_ne_reif([2, -1], [x[1], x[2]], 1, x[3]);",
+              "constraint bool_lin_le([1, 1], [x[3], x[4]], 1);"],
+             [lambda m: int(m[2] == int(2 * m[0] - m[1] != 1)),
+              lambda m: int(m[2] + m[3] <= 1)], 4),
+        ]
+        for name, lines, evals, nv in lin_enum:
+            bad = case_enum_formula(lines, evals, nv, tmp, name, verbose=verbose)
+            if bad:
+                wrong += 1
+                bad_list.append((name, bad))
+            else:
+                ok += 1
         for name, cl, nv, expect, naux in enum_cases:
             bad = case_enumeration(cl, nv, tmp, name, verbose=verbose,
                                    expect=expect, naux=naux)
