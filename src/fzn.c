@@ -51,13 +51,31 @@ static int lex(const char*src, Token**out,int*n)
             if(cnt>=cap){cap*=2;t=(Token*)psolve_realloc((void**)&t,(size_t)cap*sizeof(Token));}
             t[cnt].kind=TK_STRING;t[cnt].text=psolve_strndup(src+s+1,i-s-2);t[cnt].start=s;t[cnt].end=i;cnt++;continue;
         }
-        const char*two[]={"::","->","<-","..","{","}","[","]","(",")",",",";",":",".","=","+","-",0};
+        /* `*` and `/` are part of FlatZinc's expression grammar.  They used to
+           be unrecognized, which made the lexer reject the whole file: a model
+           containing `int_eq(2*x, 4)` exited 1 with no verdict and no message.
+           They are symbols now, so the expression parser decides what is linear
+           (a constant times a form) and what is not (analysed there). */
+        const char*two[]={"::","->","<-","..","{","}","[","]","(",")",",",";",":",".","=","+","-","*","/",0};
         int matched=0;
         for(int k=0;two[k];k++){ size_t Lk=strlen(two[k]);
             if(i+Lk<=L&&strncmp(src+i,two[k],Lk)==0){
                 if(cnt>=cap){cap*=2;t=(Token*)psolve_realloc((void**)&t,(size_t)cap*sizeof(Token));}
                 t[cnt].kind=TK_SYM;t[cnt].text=psolve_strdup(two[k]);t[cnt].start=i;t[cnt].end=i+Lk;cnt++;i+=Lk;matched=1;break; } }
-        if(!matched){free_toks(t,cnt);return -1;}
+        if(!matched){
+            /* Say what broke.  This used to return -1 silently; together with
+               the CLI's silent exit 1 that made an unreadable model look like
+               "no output", i.e. like a hung or crashed run.  An unknown
+               character is the classic instance (it is how `*` in a
+               coefficient went unnoticed). */
+            size_t ln=1,cl=1,j;
+            for(j=0;j<i;j++){ if(src[j]=='\n'){ln++;cl=1;} else cl++; }
+            fprintf(stderr,"flatzinc: line %lu, column %lu: unexpected character '%c'%s\n",
+                    (unsigned long)ln,(unsigned long)cl,
+                    isprint((unsigned char)c)?c:'?',
+                    isprint((unsigned char)c)?"":" (non-printable)");
+            free_toks(t,cnt);return -1;
+        }
     }
     if(cnt>=cap){cap++;t=(Token*)psolve_realloc((void**)&t,(size_t)cap*sizeof(Token));}
     t[cnt].kind=TK_EOF;t[cnt].text=NULL;t[cnt].start=L;t[cnt].end=L;cnt++;
@@ -84,6 +102,7 @@ static void lin_free(Lin*l){psolve_free(l->idx);psolve_free(l->coef);}
 /* expression tree value: either a scalar Lin or an array of Lin */
 typedef struct { int is_array; int n; Lin*els; } Expr;
 static Expr parse_expr(const char*s,size_t*pos,FZModel*m,int*err);
+static Expr parse_mul(const char*s,size_t*pos,FZModel*m,int*err);
 FZDecl* find_decl(FZModel*m,const char*name);
 /* Integer/float expression resolution must never pick up a set declaration:
    its columns are membership bits, not a value, so a set name in arithmetic
@@ -157,12 +176,46 @@ static Expr parse_primary(const char*s,size_t*pos,FZModel*m,int*err)
     *err=1;return e;
 }
 
-static Expr parse_expr(const char*s,size_t*pos,FZModel*m,int*err)
+/* `term := primary ( '*' primary )*`.  A constant times a linear form is a
+   linear form, which is how a coefficient reaches the reader when it is written
+   as `3*x` (FlatZinc allows the product, and hand-written or third-party output
+   uses it); a product of two non-constants is nonlinear and declines, so the
+   model is answered UNKNOWN instead of failing the read. */
+static Expr parse_mul(const char*s,size_t*pos,FZModel*m,int*err)
 {
     Expr e=parse_primary(s,pos,m,err); if(*err){expr_free2(&e);return e;}
+    while(1){
+        while(isspace((unsigned char)s[*pos]))(*pos)++;
+        if(s[*pos]!='*')break;
+        (*pos)++;
+        Expr t=parse_primary(s,pos,m,err);
+        if(*err){expr_free2(&t);expr_free2(&e);return e;}
+        if(e.n!=t.n){expr_free2(&e);expr_free2(&t);*err=1;return e;}
+        for(int i=0;i<e.n;i++){
+            Lin*a=&e.els[i]; Lin*b=&t.els[i];
+            if(a->n==0){
+                double k=a->constant;
+                lin_free(a); memset(a,0,sizeof(*a));
+                lin_into(a,b,k);                     /* k * linear form */
+            } else if(b->n==0){
+                double k=b->constant;
+                for(int j=0;j<a->n;j++)a->coef[j]*=k;
+                a->constant*=k;
+            } else {                                 /* nonlinear product */
+                expr_free2(&e); expr_free2(&t); *err=1; return e;
+            }
+        }
+        expr_free2(&t);
+    }
+    return e;
+}
+
+static Expr parse_expr(const char*s,size_t*pos,FZModel*m,int*err)
+{
+    Expr e=parse_mul(s,pos,m,err); if(*err){expr_free2(&e);return e;}
     while(1){ while(isspace((unsigned char)s[*pos]))(*pos)++;
         char op=s[*pos]; if(op!='+'&&op!='-')break; (*pos)++;
-        Expr t=parse_primary(s,pos,m,err); if(*err){expr_free2(&t);return e;}
+        Expr t=parse_mul(s,pos,m,err); if(*err){expr_free2(&t);return e;}
         double sg=(op=='+')?1.0:-1.0;
         /* combine: only handle scalar scalar-compatible; for arrays we take
            elementwise sum when both scalar-expanded */

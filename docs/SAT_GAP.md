@@ -66,6 +66,11 @@ a clause that is trivially satisfied or an empty clause falls out of the same
 simplification instead of needing its own path. The linear rows are the one
 exception: they are encoded with a sequential counter instead of an enumeration
 (§11.1b). Anything not in this table declines and keeps the CP/LP lanes.
+Coefficients and operands are read by the expression parser, which folds a
+constant factor into the linear form (`2*x`, `q[1]*2`, `-3*y` — so a row
+written as `int_eq(2*q[1], 4)` reaches the counter with coefficient 2) and
+declines a product of two variables as nonlinear; `/` is not evaluated.  See
+`docs/MINIZINC_ANALYSIS.md` §9.1.
 
 | predicate | CNF |
 |---|---|

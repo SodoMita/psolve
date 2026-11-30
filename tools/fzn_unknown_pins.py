@@ -159,6 +159,13 @@ CASES = [
      "var 0..1: b0 :: output_var;\nvar 0..1: b1 :: output_var;\n"
      "constraint fzn_diffn_k(array2d(1,2,1,2,[a0,a1,b0,b1]),"
      " array2d(1,2,1,2,[1,1,1,1]));\nsolve satisfy;\n", "SAT"),
+    # ---- products: a constant factor is linear and solved (see
+    # tools/fzn_semantics_test.py); a product of two variables is nonlinear and
+    # has to be declined honestly.  The lexer used to reject `*` outright, so
+    # this model failed the whole read -- exit 1, no verdict, no message.
+    ("nonlinear_product",
+     "array [1..2] of var 1..3: q :: output_array([1..2]);\n"
+     "constraint int_eq(q[1]*q[2], 4);\nsolve satisfy;\n", "UNKNOWN"),
 ]
 
 

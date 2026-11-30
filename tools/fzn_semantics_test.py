@@ -1288,6 +1288,79 @@ def test_cp_allsolutions_reif_clause() -> None:
     require("==========" in out, f"-a clause enumeration missing completion:\n{out}")
 
 
+def test_scalar_products() -> None:
+    """A coefficient written as `3*x`.
+
+    FlatZinc's expression grammar has products and third-party or hand-written
+    models use them, but the lexer did not even recognize `*`: the whole file
+    failed to read, `fznsolve` exited 1, printed no verdict and said nothing.
+    A constant times a linear form is linear and must be solved; a product of
+    two non-constants is nonlinear and must be declined with UNKNOWN (never a
+    silent read failure).
+    """
+    out = run_model(
+        """
+        array [1..3] of var 1..3: q :: output_array([1..3]);
+        constraint int_eq(2*q[1], 4);
+        constraint int_le(3*q[2], q[3] + 5);
+        solve satisfy;
+        """
+    )
+    require("q = array1d(1..3, [2," in out, f"coefficient was not solved:\n{out}")
+    out = run_model(
+        """
+        array [1..3] of var 1..3: q :: output_array([1..3]);
+        constraint int_eq(q[1], 2*q[2]);
+        solve satisfy;
+        """
+    )
+    require("q = array1d(1..3, [2, 1," in out, f"right-hand coefficient lost:\n{out}")
+    # an objective may carry products too
+    out = run_model(
+        """
+        var 0..5: x :: output_var;
+        var 0..5: y :: output_var;
+        constraint int_le(x, y);
+        solve maximize 3*x + 2*y;
+        """
+    )
+    require("x = 5;" in out and "y = 5;" in out, f"objective product lost:\n{out}")
+    # nonlinear: honest UNKNOWN, and the process still succeeds
+    out = run_model(
+        """
+        array [1..2] of var 1..3: q :: output_array([1..2]);
+        constraint int_eq(q[1]*q[2], 4);
+        solve satisfy;
+        """
+    )
+    require("=====UNKNOWN=====" in out,
+            f"nonlinear product was not declined honestly:\n{out}")
+
+
+def test_unreadable_model_is_not_silent() -> None:
+    """A model the reader cannot parse must say so.
+
+    fz_read() used to return -1 and fznsolve exited 1 with *no* output at all:
+    an unreadable model was indistinguishable from a crash, and with -a from a
+    model with no solutions.  That is how the lexer's missing `*` survived:
+    `int_eq(2*x, 4)` produced silence, not an error.
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write("var 1..3: x :: output_var;\nconstraint int_eq(x@, 3);\nsolve satisfy;\n")
+        path = pathlib.Path(f.name)
+    try:
+        result = subprocess.run(
+            [str(SOLVER), str(path)], text=True, capture_output=True, timeout=10
+        )
+    finally:
+        path.unlink(missing_ok=True)
+    require(result.returncode != 0, "unreadable model reported success")
+    require(result.stdout.strip() == "", f"unreadable model printed a verdict:\n{result.stdout}")
+    require("cannot read" in result.stderr, f"no diagnostic naming the file:\n{result.stderr!r}")
+    require("unexpected character '@'" in result.stderr,
+            f"the reader did not name the offending character:\n{result.stderr!r}")
+
+
 def main() -> int:
     if not SOLVER.exists():
         print(f"missing solver binary: {SOLVER}", file=sys.stderr)
@@ -1308,6 +1381,8 @@ def main() -> int:
         test_cp_gecode_offset()
         test_cp_variable_element_differential()
         test_cp_allsolutions_reif_clause()
+        test_scalar_products()
+        test_unreadable_model_is_not_silent()
     except AssertionError as exc:
         print(f"FlatZinc semantics test FAILED: {exc}", file=sys.stderr)
         return 1

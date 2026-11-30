@@ -660,6 +660,49 @@ truncated relaxation):
   version-dependent naming applies;
 * the `ortools_*` variants of the same.
 
+### 9.1 The expression grammar the reader accepts (products, and saying so)
+
+Every constraint argument reaches the encoders as text, so the reader's
+expression parser decides what a model may write.  It accepts constants,
+variable and array-element references, `+`/`-`, array literals, `array2d(...)`,
+and — since this round — `*`:
+
+* **a constant factor is linear**: `k * form` folds into that form, with the
+  constant on either side and chained (`2*q[1]`, `q[1]*2`, `2*-q[1]`,
+  `q[1]*2*2`, and objectives such as `solve maximize 3*x + 2*y`).  Nothing is
+  guessed: the fold only scales coefficients and the constant term, so the row
+  is the same one the flattener would have emitted as `[2]`.
+* **a product of two non-constant forms is nonlinear** and the constraint
+  declines: `int_eq(q[1]*q[2], 4)` answers `=====UNKNOWN=====` instead of being
+  linearized into something else.  (If the model says `int_times(a,b,c)`
+  instead, the CP lane's divisor enumeration still applies — §2 Problem 5.)
+* **`/` is lexed but not evaluated**, so `int_eq(q[1]/2, 3)` declines to
+  UNKNOWN.  Integer division rounding is version-dependent (`mzn_div`); a
+  silent reassociation would be worse than the honest decline.
+
+The reason this needs stating: the lexer's symbol table had no `*` at all, so a
+model containing a coefficient form failed the *whole read*, `fznsolve` exited
+1, printed no verdict and said nothing.  Silence there is the worst possible
+answer — an empty stdout with a nonzero status is indistinguishable from a
+crash (and, under `-a`, from a model with no solutions), which is exactly how
+the missing symbol survived a corpus that only ever wrote `int_lin_eq([2], ...)`.
+A failed read now speaks:
+
+```
+flatzinc: line 2, column 20: unexpected character '@'
+fznsolve: cannot read model.fzn: malformed model or a declaration the reader
+          does not support (no verdict)
+```
+
+The first line comes from the lexer (line, column and the offending byte), the
+second from the CLI, so every non-zero exit names the file.  Gates:
+`tools/fzn_semantics_test.py` gained `test_scalar_products` (the coefficient
+forms above plus the nonlinear decline and a product inside an objective) and
+`test_unreadable_model_is_not_silent` (a model with an unknown character must
+exit nonzero with an empty stdout *and* both diagnostics); both fail on the
+pre-fix binary.  `tools/fzn_unknown_pins.py` pins `nonlinear_product` as
+UNKNOWN in single mode and under `-a`.
+
 ## 10. Gap audit against OR-Tools CP-SAT: vocabulary, soundness, speed (2026-11-29)
 
 §9 closed individual builtins as they were reported.  This section answers the

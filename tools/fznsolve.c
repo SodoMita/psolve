@@ -67,7 +67,15 @@ int main(int argc,char**argv)
 
     {
         struct timespec t0,t1; clock_gettime(CLOCK_MONOTONIC,&t0);
-        if (fz_read((const char*)pathbuf, &m) != 0) { psolve_frame_pop(&ef); rc = 1; goto done; }
+        if (fz_read((const char*)pathbuf, &m) != 0) {
+            /* Never exit 1 without saying so: an empty stdout plus a nonzero
+               status is indistinguishable from a crash (and, with -a, from an
+               empty model set).  The reader may already have named the exact
+               offence (e.g. "unexpected character"); this line says which file
+               and that no verdict was produced. */
+            fprintf(stderr, "fznsolve: cannot read %s: malformed model or a declaration the reader does not support (no verdict)\n", pathbuf);
+            psolve_frame_pop(&ef); rc = 1; goto done;
+        }
         fz_solve(&m, &sol);
         /* roadmap 6.4: verdict-printing exits pass the unified evidence
            entry point.  Two FlatZinc lanes are checked here:
