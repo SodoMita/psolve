@@ -12,8 +12,10 @@ share no code with it:
   * random connectives (bool_eq/ne/le/lt/ge/gt and their _reif forms,
     bool_not/and/or/xor, array_bool_and/or/xor, bool_clause_reif) mixed into
     one formula and evaluated against a truth table,
-  * `-a` enumeration, which the CDCL lane deliberately declines (it stays with
-    the CP engine) -- the enumerated set must equal the brute-force set.
+  * `-a` enumeration through the CDCL lane: the enumerated set must equal the
+    brute-force set (or the combinatorial/pigeonhole oracle), each model must be
+    printed exactly once, and the lane marker must show CDCL did the work, so
+    the printed solution set cannot depend on which lane answered.
 
     python3 tools/fzn_sat_verify.py [N] [SEED] [-v]
 
@@ -67,9 +69,14 @@ def php_sat(n):
 
 
 # ---------------------------------------------------------------- plumbing
-def write_model(cl, nvars, path):
+def write_model(cl, nvars, path, naux=0):
+    """`cl` is a CNF over x[1..nvars]; `naux` extra Boolean variables y[1..naux]
+    are declared but kept out of the output array, so each printed solution is a
+    projection of several models (the `-a` driver must not print it twice)."""
     with open(path, "w") as f:
         f.write("array [1..%d] of var bool: x :: output_array([1..%d]);\n" % (nvars, nvars))
+        if naux:
+            f.write("array [1..%d] of var bool: y;\n" % naux)
         for c in cl:
             pos = [abs(l) for l in c if l > 0]
             neg = [abs(l) for l in c if l < 0]
@@ -159,22 +166,32 @@ def case_verdict(cl, nvars, tmp, name, expect=None, verbose=False):
     return bad
 
 
-def case_enumeration(cl, nvars, tmp, name, verbose=False):
-    """-a must enumerate exactly the brute-force model set (CDCL declines, CP
-    answers -- this is the regression guard for that hand-off)."""
-    if nvars > 10:
+def case_enumeration(cl, nvars, tmp, name, verbose=False, expect=None, naux=0):
+    """-a must enumerate exactly the model set, through the CDCL lane, without
+    repeats.  Three independent failures are checked: the lane (`sat-cdcl` must
+    appear -- otherwise a fallback lane answered and the encoder bugs are
+    invisible), the set (brute force, or `expect` for sizes brute force cannot
+    reach), and the print count (a model must not be reported twice; with aux
+    variables `naux > 0` several models project onto one printed solution, so
+    there the printed count is the *projected* count and only the set is
+    pinned)."""
+    if expect is None and nvars > 10:
         return None
     path = os.path.join(tmp, name + ".fzn")
-    write_model(cl, nvars, path)
+    write_model(cl, nvars, path, naux=naux)
     verdict, sols = run(path, extra=("-a",))
-    models = brute_force_models(cl, nvars)
+    want = set(expect if expect is not None else brute_force_models(cl, nvars))
     got = set(sols)
-    want = set(models)
     bad = None
-    if run.cdcl:
-        bad = "-a was answered by the CDCL lane (it must stay with the CP engine)"
-        return bad
-    if got != want:
+    if not run.cdcl:
+        bad = "the CDCL lane declined -a (the solution set came from a fallback lane)"
+    elif not want and verdict != "UNSAT":
+        bad = "-a found %d solutions for an unsatisfiable model" % len(got)
+    elif want and verdict == "UNSAT":
+        bad = "-a printed UNSATISFIABLE (the model is satisfiable)"
+    elif not naux and len(sols) != len(got):
+        bad = "duplicate models printed (%d prints, %d distinct)" % (len(sols), len(got))
+    elif got != want:
         missing = sorted(want - got)[:3]
         extra = sorted(got - want)[:3]
         bad = "enumeration mismatch (missing %d e.g. %s, extra %d e.g. %s)" % (
@@ -182,6 +199,18 @@ def case_enumeration(cl, nvars, tmp, name, verbose=False):
     if verbose:
         print("  [%s -a] %d solutions%s" % (name, len(got), "" if not bad else " -> " + bad))
     return bad
+
+
+def php_sat_models(n):
+    """Every model of php_sat(n) is a permutation of the n columns."""
+    p = [[i * n + j + 1 for j in range(n)] for i in range(n)]
+    out = set()
+    for perm in itertools.permutations(range(n)):
+        m = [0] * (n * n)
+        for i in range(n):
+            m[p[i][perm[i]] - 1] = 1
+        out.add(tuple(m))
+    return out
 
 
 # ------------------------------------------------- connective formulas
@@ -437,13 +466,36 @@ def main():
                 bad_list.append(("wide%d" % width, bad))
             else:
                 ok += 1
-        # -a enumeration must stay exact (the CDCL lane declines -a on purpose)
+        # -a enumeration through the CDCL lane: the printed set must equal the
+        # brute-force set, with no repeats, and the lane marker must show that
+        # the CDCL lane enumerated it (a fallback may not change the answer).
+        enum_cases = []
         for i in range(3):
-            cl, nv = rand_cnf(rng, 8, 40)
-            bad = case_enumeration(cl, nv, tmp, "enum%d" % i, verbose=verbose)
+            # at ratio 4 a random 8-variable CNF is usually UNSAT and the case
+            # would only exercise the exhaustion path, so plant satisfiability
+            for _ in range(50):
+                cl, nv = rand_cnf(rng, 8, 40)
+                if brute_force_models(cl, nv):
+                    break
+            enum_cases.append(("enum%d" % i, cl, nv, None, 0))
+        # ... and one UNSAT enumeration: the loop must end on exhaustion, not on
+        # a repeat (PHP(4,3): 12 variables, 4 pigeons into 3 holes)
+        cl, nv = php(3)
+        enum_cases.append(("enum_unsat", cl, nv, [], 0))
+        # satisfiable pigeonhole: 5x5 has 5! models and 55 clauses -- the case
+        # where a watch attached to an already-false literal let the solver
+        # re-report models and stop one short (119 of 120)
+        for k in (3, 4, 5):
+            cl, nv = php_sat(k)
+            enum_cases.append(("php_enum%d" % k, cl, nv, php_sat_models(k), 0))
+        # aux variables outside the output array: two models, one printed tuple
+        enum_cases.append(("enum_proj", [[1, 2, 3], [-1, -2]], 3, None, 2))
+        for name, cl, nv, expect, naux in enum_cases:
+            bad = case_enumeration(cl, nv, tmp, name, verbose=verbose,
+                                   expect=expect, naux=naux)
             if bad:
                 wrong += 1
-                bad_list.append(("enum%d" % i, bad))
+                bad_list.append((name, bad))
             elif bad is None:
                 pass
             else:

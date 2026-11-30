@@ -16,18 +16,21 @@ Three lanes can answer a clause model, in this order:
 1. **The CDCL core** (`src/sat.c`, `src/sat.h`) — used when every decision
    variable is Boolean, every constraint is one of the predicates in §11.1a
    (clauses, the Boolean connectives, the relations and their reified forms),
-   the model is `solve satisfy`, and `-a` was not requested.  It is a textbook
+   and the model is `solve satisfy`, `-a` included.  It is a textbook
    MiniSat/Glucose-class solver: two-watched-literal propagation, VSIDS
    activity with phase saving, 1-UIP learning with local clause minimisation,
    Glucose-style LBD restarts with a Luby fallback, and LBD-based learnt-clause
    reduction (watch lists are rebuilt after a reduction, so no stale clause
    index can outlive a deletion), with a per-watcher blocker literal so a
    satisfied clause costs one array read instead of a cache miss.  A returned model is re-checked against the
-   clause set inside the bridge before it is printed; a mismatch declines to
-   the other lanes rather than printing an unverified witness.
+   clause set inside the bridge before it is printed, and `-a` re-checks every
+   model of the enumeration the same way; a mismatch declines to the CP engine
+   for a verdict, and for `-a` it stops the enumeration and reports `UNKNOWN`
+   (no closing `==========`) rather than printing an unverified witness or
+   handing a half-printed set to the CP lane.
 2. **The finite-domain CP engine** (`src/fz_cp.inc`, `CPK_CLAUSE`) — everything
-   the CDCL core declines (`-a`, clauses mixed with globals or with any
-   non-Boolean variable).  Unit propagation by rescanning every clause, MRV +
+   the CDCL core declines (clauses mixed with globals or with any non-Boolean
+   variable, and the predicates outside §11.1a).  Unit propagation by rescanning every clause, MRV +
    ascending-value branching, per-branch domain copy, no learning.  Node cap
    2·10⁶, then "cannot certify".
 3. **LP-based MIP branch-and-bound** — models with float variables or
@@ -49,7 +52,7 @@ Mechanism checklist after this change:
 | assumptions / incremental SAT under a shared DB | **absent** |
 | DRAT/LRAT proof output | **absent** (LP/MIP still has Farkas certificates) |
 | DIMACS CNF input | **absent** — clauses only through FlatZinc |
-| `-a` all-model enumeration through the CDCL core | **absent** (delegated to CP) |
+| `-a` all-model enumeration through the CDCL core | **present** (blocking clause over every declared variable, per-model witness re-check, output-wise dedupe shared with the LP/MIP driver) |
 | parallelism | **absent** |
 
 ### 11.1a What the CDCL lane encodes
@@ -82,6 +85,24 @@ Two properties were bugs before they were tests, and both are now gated:
   wrong as soon as an element is a constant;
 * the same holds for the `clause → b` direction of `bool_clause_reif`.
 
+Two more of these were only visible under `-a`, because enumeration drives the
+core incrementally (solve, print, add a blocking clause, solve again) — a path
+no single-verdict run takes:
+
+* a clause added at level 0 was *attached but never propagated*.  With the trail
+  left over from the previous model nothing examined the new blocking clause,
+  every variable was already assigned, and the loop re-reported the same model
+  for ever (the first enumeration harness printed `111, 110, 100, 101, 011,
+  011, 011, …`).  `sat_add_clause` now cancels to level 0 first and then settles
+  the clause itself: falsified → `ok = 0`, one unassigned literal → enqueue it;
+* a clause whose first two literals were **already false** at level 0 was never
+  revisited either, because propagation only reacts to a literal *becoming*
+  false.  Such a clause is silently unenforced, so the search returned models
+  that violated it: PHP-sat(5) enumerated 119 of its 120 models and then
+  repeated the 119th for ever (it died on memory; the standalone harness caught
+  the repeated model and the violated blocking clauses).  `sat_add_clause` now
+  orders the literals so the watched pair is never a false-at-level-0 literal.
+
 And one illusion, measured the hard way: a check that only compares verdicts
 cannot tell whether the CDCL lane answered or quietly declined and let the
 CP/LP lanes answer. The first version of the widened encoder capped a clause at
@@ -89,10 +110,11 @@ CP/LP lanes answer. The first version of the widened encoder capped a clause at
 n+1 literals wide) — the verdicts stayed correct and php10_9 merely "became"
 12x slower (13 s on the CDCL lane, >150 s once the CP lane was answering).
 So `fz_sat_try` now reports the lane on stderr under `PSOLVE_SAT_TRACE=1`, the
-gate *insists* the marker is present for every case it checks (and absent for
-`-a`, which must stay with the CP engine), the benchmark flags any row a
-fallback lane answered and exits non-zero, and the gate carries a wide-clause
-regression (9/12/14-literal clauses).
+gate *insists* the marker is present for every case it checks — `-a` included,
+so the printed solution set cannot quietly come from the CP engine — the
+benchmark fails the run on any row a fallback lane answered and on any
+enumeration whose count is off, and the gate carries a wide-clause regression
+(9/12/14-literal clauses).
 
 ### 11.2 Measured
 
@@ -118,6 +140,19 @@ small instances.
 | color45 SAT | 17 ms / 8 nd | 4.2 ms / 4 nd | 0.46 ms | 9.0x (6.6x) |
 | php_sat8 SAT | 12 ms / 29 nd | 2.5 ms / 154 nd | 0.19 ms | 13x (7.3x) |
 | php_sat10 SAT | 8.0 ms / 46 nd | 3.3 ms / 175 nd | 0.76 ms | 4.4x (2.9x) |
+
+`-a` enumeration, the same models (satisfiable pigeonhole has exactly k!
+solutions, so the count is an oracle, not an estimate), CDCL lane vs the CP
+engine that answered `-a` before this change (commit `c73f1e2`):
+
+| instance | models | CDCL lane | CP engine |
+|---|---|---|---|
+| php_sat5 (25 vars, 55 clauses) | 120 | **4.4 ms** | 278 ms |
+| php_sat6 (36 vars, 96 clauses) | 720 | **32 ms** | 6.5 s |
+| php_sat7 (49 vars, 154 clauses) | 5 040 | **446 ms** | >300 s (killed) |
+
+Every count is exact and no model is printed twice (`php_sat8`, 40 320 models,
+is left out of the table because the CP engine cannot reach it at all).
 
 What the numbers say:
 
@@ -164,9 +199,12 @@ Both are hard gates in `test.sh`:
 * `python3 tools/fzn_sat_verify.py 8 20261125` — the routing through the
   bridge: random CNF (verdict *and* witness vs truth tables), pigeonhole
   UNSAT, satisfiable pigeonhole, random connective formulas (§11.1a) evaluated
-  against a truth table, and `-a` enumeration equality against brute force
-  (which the CDCL lane declines, so this also guards the hand-off back to the
-  CP engine). Every verdict is also required to come *from* the CDCL lane.
+  against a truth table, and `-a` enumeration equality against brute force or
+  the pigeonhole oracle (php_sat(3/4/5) must print 6/24/120 models, an aux
+  variable outside the output array must not duplicate a printed solution, and
+  an unsatisfiable model must end the loop on exhaustion). Every verdict *and
+  every enumeration* is also required to come from the CDCL lane: the marker
+  must be on stderr, so a fallback that answers the same set still fails.
 
 ### 11.4 What is still missing before "a full SAT solver"
 
@@ -175,11 +213,12 @@ In the order that pays:
 1. **Inprocessing** — clause vivification, subsumption/strengthening, and
    bounded variable elimination.  This is what closes the PHP n ≥ 10 gap and
    it is also the largest remaining payoff on structured instances.
-2. **Extend the CDCL lane's reach further** — (a) `-a` enumeration through
-   blocking clauses so enumeration also benefits; (b) `bool_lin_eq/le`
+2. **Extend the CDCL lane's reach further** — (a) `bool_lin_eq/le`
    (cardinality rows) via a sequential-counter encoding, the last Boolean
-   vocabulary this lane still declines; (c) keep clause-heavy *mixed* models in
-   a CDCL lane instead of the LP lane (which is ~250x worse on the same CNF).
+   vocabulary this lane still declines; (b) keep clause-heavy *mixed* models in
+   a CDCL lane instead of the LP lane (which is ~250x worse on the same CNF);
+   (c) `-a` under an objective (`solve optimize`, enumerating the improving
+   solutions) still goes to the MIP lane.
 3. **DRAT/LRAT output** so Boolean UNSAT verdicts are checkable by third
    parties, matching what the Farkas certificates do for the LP/MIP lanes.
 4. **Assumptions + incremental solving** (shared clause DB across calls) if a

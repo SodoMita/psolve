@@ -900,7 +900,10 @@ every pure Boolean model to it -- all decision variables Boolean, every
 constraint one of `bool_clause`, `bool_clause_reif`, `bool_not`,
 `bool_and/or/xor`, `array_bool_and/or/xor`, `bool_eq/ne/le/lt/ge/gt` (and their
 `_reif` forms, plus the `int_*` comparisons when every variable is Boolean),
-`solve satisfy`, no `-a`.  Each of those is encoded to CNF by forbidding the
+and `solve satisfy` -- including `-a` all-model enumeration, which the lane now
+answers itself by re-solving under a blocking clause per model (the printed
+solution set is deduplicated on the output array, so `-a` output does not depend
+on which lane answered).  Each predicate is encoded to CNF by forbidding the
 assignments it excludes; models it declines keep the previous behaviour (CP
 engine, then LP-based MIP).  `bool_lin_eq/le` cardinality rows are the Boolean
 vocabulary this lane still hands to the CP/MIP lanes.
@@ -912,8 +915,10 @@ every size up to n = 10 (12.8 s vs CaDiCaL's 4.4 s), with no timeouts and no
 UNKNOWNs left in the suite.  `./sat-selftest` (core
 vs exhaustive truth tables, pigeonhole by counting, permutation check on
 satisfiable pigeonhole) and `tools/fzn_sat_verify.py` (routing, witnesses,
-`-a` enumeration equality) are hard gates in `test.sh`;
+`-a` enumeration equality through the same lane, with `k!` as the oracle on
+satisfiable pigeonhole and a no-repeats check) are hard gates in `test.sh`;
 `tools/sat_gap_bench.py` reproduces the table and fails on any verdict
-mismatch.  What is still missing -- inprocessing, `-a` through blocking
-clauses, reified/Boolean-row constraints in the CDCL lane, DRAT, assumptions,
-a DIMACS front end -- is listed in §11.4 of docs/SAT_GAP.md.
+mismatch, on any row a fallback lane answered, and on any enumeration whose
+count is off.  What is still missing -- inprocessing, `bool_lin_*` cardinality
+rows, clause-heavy mixed models in the CDCL lane, DRAT, assumptions, a DIMACS
+front end -- is listed in §11.4 of docs/SAT_GAP.md.

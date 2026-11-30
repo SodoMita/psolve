@@ -7,7 +7,8 @@ answer it, in this order:
   * the CDCL core (`src/sat.c`, since 2026-11-25): watched literals, VSIDS
     with phase saving, 1-UIP learning with minimisation, Glucose-style
     restarts, LBD-based reduction.  Used when every decision variable is
-    Boolean and every constraint is `bool_clause` (and not for `-a`).
+    Boolean and every constraint is `bool_clause`, including `-a` all-model
+    enumeration (blocking clause per model).
   * the finite-domain CP engine (`src/fz_cp.inc`, CPK_CLAUSE): unit
     propagation by rescanning every clause, MRV + ascending-value branching,
     per-branch domain copy, no learning.  Node cap 2e6.
@@ -27,12 +28,19 @@ same clause sets, so the loss is measured rather than asserted.
                                                 # exercise the node caps
     python3 tools/sat_gap_bench.py --timeout 30 --solver ./fznsolve
 
+The `-a`/`--all-solutions` columns are enumeration rows: satisfiable pigeonhole
+has exactly k! models, so the printed count is an oracle for the enumeration
+loop (a lost or repeated model fails the run).  A row that a *fallback* lane
+answered, or whose enumeration count is wrong, also fails the run -- a verdict
+proves nothing about the CDCL core if another lane produced it.
+
 The comparison is skipped with a note when `python-sat` is not installed; the
 `fznsolve` columns are still printed, and every number in docs/SAT_GAP.md was
 produced by a run of this file with the default seed.
 """
 
 import argparse
+import math
 import os
 import random
 import re
@@ -97,10 +105,13 @@ def coloring(nv_, p, rng, k=3):
 
 
 # ---------------------------------------------------------------- plumbing
-def write_fzn(cl, nv, path):
-    """CNF as a FlatZinc bool_clause model -- the only clause entry point."""
+def write_fzn(cl, nv, path, output=False):
+    """CNF as a FlatZinc bool_clause model -- the only clause entry point.
+    `output=True` annotates the array as output, which `-a` needs: without it the
+    enumeration is correct but prints nothing to count."""
     with open(path, "w") as f:
-        f.write("array [1..%d] of var bool: x;\n" % nv)
+        f.write("array [1..%d] of var bool: x%s;\n"
+                % (nv, " :: output_array([1..%d])" % nv if output else ""))
         for c in cl:
             pos = [abs(l) for l in c if l > 0]
             neg = [abs(l) for l in c if l < 0]
@@ -110,26 +121,27 @@ def write_fzn(cl, nv, path):
         f.write("solve satisfy;\n")
 
 
-def run_psolve(solver, path, tmo, repeat=1):
+def run_psolve(solver, path, tmo, repeat=1, extra=()):
     """Run once (or `repeat` times, keeping the fastest).  Clause-search times on
     pigeonhole instances move by tens of percent between runs of the same binary
     because the search path is chaotic; the fastest of a few runs is the
     comparable number, so --repeat is the honest way to quote a ratio."""
-    best, best_v, best_n = None, "TIMEOUT", None
+    best, best_v, best_n, best_m = None, "TIMEOUT", None, 0
     for _ in range(max(1, repeat)):
         t0 = time.time()
         try:
-            r = subprocess.run([solver, "-s", "-n", "100000000", path],
+            r = subprocess.run([solver, "-s", "-n", "100000000", *extra, path],
                                capture_output=True, text=True, timeout=tmo,
                                env=dict(os.environ, PSOLVE_SAT_TRACE="1"))
         except subprocess.TimeoutExpired:
-            return None, "TIMEOUT", None
+            return None, "TIMEOUT", None, 0
         dt = time.time() - t0
         if best is None or dt < best:
             best = dt
             run_psolve.cdcl = "sat-cdcl" in r.stderr
             best_v, best_n = None, None
             out = r.stdout
+            best_m = out.count("array1d(")
             if "UNSATISFIABLE" in out:
                 best_v = "UNSAT"
             elif "UNKNOWN" in out:
@@ -140,7 +152,7 @@ def run_psolve(solver, path, tmo, repeat=1):
                 best_v = "?"
             m = re.search(r"mzn-stat: nodes=(\d+)", out)
             best_n = int(m.group(1)) if m else None
-    return best, best_v, best_n
+    return best, best_v, best_n, best_m
 
 
 def run_pysat(cls, cl, tmo):
@@ -160,20 +172,28 @@ def measure_floor(solver, tmo):
         f.write("array [1..1] of var bool: x;\nconstraint bool_clause([x[1]], []);\nsolve satisfy;\n")
     best = None
     for _ in range(5):
-        dt, _, _ = run_psolve(solver, path, tmo)
+        dt, _, _, _ = run_psolve(solver, path, tmo)
         if dt is not None and (best is None or dt < best):
             best = dt
     return best or 0.0
 
 
-def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1):
-    write_fzn(cl, nv, "/tmp/sat_gap_%s.fzn" % name)
+def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1, extra=(),
+          want_models=None):
+    """One row.  `want_models` turns the row into an `-a` enumeration case: the
+    printed solution count is the oracle (k! for satisfiable pigeonhole), so a
+    model that is lost or reported twice fails the run even though every
+    individual verdict would look fine."""
+    write_fzn(cl, nv, "/tmp/sat_gap_%s.fzn" % name, output=want_models is not None)
     path = "/tmp/sat_gap_%s.fzn" % name
-    dt, verdict, nodes = run_psolve(solver, path, tmo, repeat)
+    dt, verdict, nodes, models = run_psolve(solver, path, tmo, repeat, extra)
     cdcl = bool(getattr(run_psolve, "cdcl", False))
     row = {"name": name, "vars": nv, "cls": len(cl),
-           "ps": dt, "pv": verdict, "pn": nodes, "cdcl": cdcl}
-    if Cadical153 is not None:
+           "ps": dt, "pv": verdict, "pn": nodes, "cdcl": cdcl, "pm": models}
+    if want_models is not None:
+        row["want_models"] = want_models
+        row["bad_models"] = (models != want_models)
+    if Cadical153 is not None and want_models is None:
         try:
             d2, v2, dec = run_pysat(Cadical153, cl, tmo)
             row.update(cadu=d2, cav=v2, cadec=dec)
@@ -191,6 +211,9 @@ def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1):
     line = "%-16s vars=%4d cls=%5d  psolve=%10s %-7s nodes=%-8s" % (
         name, nv, len(cl), p, row["pv"],
         "-" if row["pn"] is None else row["pn"])
+    if want_models is not None:
+        line += "  models=%-6d want=%d%s" % (models, want_models,
+                                            "" if not row["bad_models"] else "  [MISSING/EXTRA]")
     if row.get("ps") and not row.get("cdcl"):
         line += "   [FALLBACK LANE: the CDCL core declined this model]"
     if row.get("cadu"):
@@ -234,6 +257,12 @@ def main():
     for n in (8, 10):
         cl, nv = php_sat(n)
         bench(solver, "php_sat%d" % n, cl, nv, a.timeout, rows, floor, a.repeat)
+    # `-a` enumeration: satisfiable pigeonhole has exactly k! models, so the
+    # printed count is an oracle for the enumeration loop itself
+    for n in (5, 6, 7):
+        cl, nv = php_sat(n)
+        bench(solver, "php_sat%d_all" % n, cl, nv, a.timeout, rows, floor, a.repeat,
+              extra=("-a",), want_models=math.factorial(n))
     if a.big:
         for n in (10,):
             cl, nv = php_clauses(n)
@@ -248,9 +277,18 @@ def main():
         return 1
     timeouts = [r["name"] for r in rows if r["ps"] is None]
     unknown = [r["name"] for r in rows if r["pv"] == "UNKNOWN"]
-    print("\nsat_gap_bench: %d instances, %d verdict mismatches, %d timeouts, %d UNKNOWN"
-          % (len(rows), len(bad), len(timeouts), len(unknown)))
-    return 0
+    # a verdict that a fallback lane produced proves nothing about the CDCL core,
+    # and an `-a` row whose count is off is a soundness bug, not a slow run
+    fallback = [r["name"] for r in rows if r.get("ps") and not r.get("cdcl")]
+    counting = [r["name"] for r in rows if r.get("bad_models")]
+    if fallback:
+        print("\nsat_gap_bench: FALLBACK LANE answered: %s" % ", ".join(fallback))
+    if counting:
+        print("\nsat_gap_bench: enumeration count wrong: %s" % ", ".join(counting))
+    print("\nsat_gap_bench: %d instances, %d verdict mismatches, %d timeouts, %d UNKNOWN, "
+          "%d fallback rows, %d bad enumerations"
+          % (len(rows), len(bad), len(timeouts), len(unknown), len(fallback), len(counting)))
+    return 1 if (bad or fallback or counting) else 0
 
 
 if __name__ == "__main__":

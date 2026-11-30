@@ -6066,6 +6066,26 @@ static void fz_seen_rehash(FZSolveCtx *ctx,size_t cap)
     psolve_free(ctx->slots);ctx->slots=slots;ctx->slot_cap=cap;
 }
 
+/* Set up the duplicate-output filter for `-a`.  Shared by the LP/MIP driver and
+   by the CDCL enumeration lane: both print solutions through the same filter,
+   so a model whose outputs are a projection of its variables prints the same
+   solution set whichever lane answers. */
+static void fz_solve_ctx_init(FZSolveCtx *ctx,const FZModel *m,FZSolution *sol)
+{
+    memset(ctx,0,sizeof(*ctx));
+    ctx->m=m;ctx->sol=sol;
+    ctx->dedupe_outputs=(sol->all_solutions&&m->solve_kind==0);
+    if(!ctx->dedupe_outputs)return;
+    for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
+        size_t per=(size_t)m->decls[d].n;
+        if(m->decls[d].is_set)per*=(size_t)(m->decls[d].vw>0?m->decls[d].vw:1);
+        if(per>SIZE_MAX-ctx->key_len)psolve_fail(PSOLVE_ERR_OOM);
+        ctx->key_len+=per;
+    }
+    if(ctx->key_len>SIZE_MAX/sizeof(uint64_t))psolve_fail(PSOLVE_ERR_OOM);
+    ctx->scratch=(uint64_t*)psolve_calloc(ctx->key_len?ctx->key_len:1,sizeof(uint64_t));
+}
+
 /* Return 1 for a new visible FlatZinc output tuple and 0 for a duplicate.
    Auxiliary selector binaries are implementation details, not distinct user
    solutions; enumerating them used to print repeated output assignments. */
@@ -6314,7 +6334,7 @@ static void satc_conn2(SatCnf*cnf,const SatOperand*x,const SatOperand*y,
 static int fz_sat_try(const FZModel*m,FZSolution*sol)
 {
     if(!m||!sol)return 0;
-    if(m->solve_kind!=0||sol->all_solutions)return 0;   /* -a stays with CP */
+    if(m->solve_kind!=0)return 0;              /* optimisation stays with CP/LP */
     if(m->nvars<=0)return 0;
     for(int d=0;d<m->ndecl;d++){
         const FZDecl*decl=&m->decls[d];
@@ -6485,6 +6505,63 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     /* ---- solve ---------------------------------------------------- */
     SatSolver *sat=sat_new(m->nvars);
     for(int i=0;i<cnf.ncl;i++)sat_add_clause(sat,cnf.cls[i],cnf.cln[i]);
+
+    if(sol->all_solutions){
+        /* `-a`: enumerate every model by adding its blocking clause and
+           re-solving.  The blocking clause covers every variable the model
+           declares, so each model is visited exactly once and the loop
+           terminates; duplicate *output* tuples are filtered with the same
+           helper the LP/MIP driver uses, so the printed solution set does not
+           depend on which lane answered. */
+        FZSolveCtx dctx; fz_solve_ctx_init(&dctx,m,sol);
+        int *block=(int*)psolve_malloc((size_t)(m->nvars>0?m->nvars:1)*sizeof(int));
+        int verified=1, r=cnf.unsat?0:sat_solve(sat);
+        while(r==1){
+            for(int v=0;v<m->nvars;v++)sol->x[v]=sat_model_value(sat,v)?1.0:0.0;
+            /* same rule as the single-model path: never print a witness this
+               bridge has not re-checked against its own clause set */
+            for(int i=0;i<cnf.ncl&&verified;i++){
+                int satc=0;
+                for(int j=0;j<cnf.cln[i]&&!satc;j++){
+                    int l=cnf.cls[i][j];
+                    if((l>0)==(sat_model_value(sat,(l>0?l:-l)-1)!=0))satc=1;
+                }
+                if(!satc)verified=0;
+            }
+            if(!verified)break;                 /* decline: let CP enumerate */
+            if(!dctx.dedupe_outputs||fz_seen_output(&dctx,sol->x)){
+                fz_print_one_solution(m,sol->x,sol->nvars);
+                sol->num_solutions++;
+            }
+            for(int v=0;v<m->nvars;v++)
+                block[v]=sat_model_value(sat,v)?-(v+1):(v+1);   /* excludes this model */
+            sat_add_clause(sat,block,m->nvars);
+            r=sat_solve(sat);
+        }
+        psolve_free(block);
+        fz_solve_ctx_free(&dctx);
+        if(!verified){
+            /* A model this bridge cannot re-check means the enumeration is not
+               certifiable.  Declining to the CP lane would print the survivors
+               a second time, so the honest answer is UNKNOWN (with no closing
+               `==========`, the standard "the enumeration stopped early"
+               signal) rather than a complete-looking set. */
+            sol->status=2;
+            sat_free(sat);
+            satc_free(&cnf);
+            return 1;
+        }
+        sol->status=0;                       /* the enumeration is exhaustive */
+        sol->nodes=sat_decisions(sat);
+        if(getenv("PSOLVE_SAT_TRACE"))
+            fprintf(stderr,"sat-cdcl %s clauses=%d vars=%d dec=%ld models=%d\n",
+                    sol->num_solutions?"SAT":"UNSAT",cnf.ncl,m->nvars,
+                    sat_decisions(sat),sol->num_solutions);
+        sat_free(sat);
+        satc_free(&cnf);
+        return 1;
+    }
+
     int verdict=cnf.unsat?0:sat_solve(sat);
     if(verdict==1){
         /* Never print a model this bridge has not re-checked itself: the
@@ -6692,18 +6769,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     for(int vi=nv;vi<ntot;vi++){if(b.isint&&b.isint[vi]){isint[vi]=1;any_int=1;}}
     sol->nvars=ntot;
     sol->x=(double*)psolve_realloc((void**)&sol->x,(size_t)(ntot?ntot:1)*sizeof(double));
-    FZSolveCtx ctx;memset(&ctx,0,sizeof(ctx));ctx.m=m;ctx.sol=sol;
-    ctx.dedupe_outputs=(sol->all_solutions&&m->solve_kind==0);
-    if(ctx.dedupe_outputs){
-        for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
-            size_t per=(size_t)m->decls[d].n;
-            if(m->decls[d].is_set)per*=(size_t)(m->decls[d].vw>0?m->decls[d].vw:1);
-            if(per>SIZE_MAX-ctx.key_len)psolve_fail(PSOLVE_ERR_OOM);
-            ctx.key_len+=per;
-        }
-        if(ctx.key_len>SIZE_MAX/sizeof(uint64_t))psolve_fail(PSOLVE_ERR_OOM);
-        ctx.scratch=(uint64_t*)psolve_calloc(ctx.key_len?ctx.key_len:1,sizeof(uint64_t));
-    }
+    FZSolveCtx ctx;fz_solve_ctx_init(&ctx,m,sol);
     if(any_int){
         MIP mip;memset(&mip,0,sizeof(mip));
         mip.n=ntot;mip.m=b.nrows;mip.c=lp.c;mip.Acolptr=lp.Acolptr;mip.Arow=lp.Arow;mip.Aval=lp.Aval;

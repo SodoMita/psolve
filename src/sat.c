@@ -651,6 +651,12 @@ void sat_free(SatSolver *s)
 void sat_add_clause(SatSolver *s, const int *lits, int n)
 {
     if (!s || !s->ok) return;
+    /* Clauses are added at level 0.  The non-incremental caller never notices,
+       but all-model enumeration drives the solver in a loop (solve, print, add
+       a blocking clause, solve again), and an assignment left over from the
+       previous model would silently violate the new clause: nothing would
+       propagate it and the search would continue from a stale state. */
+    sat_cancel_until(s, 0);
     int *tmp = (int *)psolve_malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
     int m = 0, satisfied = 0;
     for (int i = 0; i < n; i++) {
@@ -686,10 +692,31 @@ void sat_add_clause(SatSolver *s, const int *lits, int n)
         psolve_free(tmp);
         return;
     }
+    /* Watch only literals that are not false at level 0.  A watch sitting on a
+       literal that is *already* false never fires -- propagation only reacts to
+       a literal becoming false -- so a clause added with two false watches
+       would be silently unenforced and the search could return a model that
+       violates it.  Enumerating all models adds clauses exactly like that
+       (after a few models the level-0 units pin part of the assignment). */
+    int first = 0;
+    for (int k = 0; k < m; k++) {
+        if (sat_lit_value(s, tmp[k]) != 0) {
+            int t = tmp[k]; tmp[k] = tmp[first]; tmp[first] = t; first++;
+        }
+    }
     int ci = sat_new_clause(s, m, 0);
     memcpy(s->cs[ci].lits, tmp, (size_t)m * sizeof(int));
-    psolve_free(tmp);
     sat_attach(s, ci);
+    /* The new clause has to take effect *now*: a caller that adds clauses while
+       the solver is at level 0 (all-model enumeration does exactly that) would
+       otherwise leave a unit or a falsified clause in the watch lists with
+       nothing to trigger it, and the search -- finding every variable assigned
+       -- would report the previous model again.  `first` counts the literals
+       that are not false at level 0; all of them are unassigned, because a true
+       literal returned above. */
+    if (first == 0) { psolve_free(tmp); s->ok = 0; return; }   /* falsified */
+    if (first == 1) sat_unchecked_enqueue(s, tmp[0], ci);      /* unit */
+    psolve_free(tmp);
 }
 
 int sat_solve(SatSolver *s)
