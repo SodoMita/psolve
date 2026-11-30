@@ -769,6 +769,10 @@ the way the community measures.
   use); a routing-*table doc* in docs lists every predicate → disposition.
 
 ### 11.2 Predicate surface audit vs MiniZinc 2.9.x stdlib
+- **Exactness rule (2026-11-25):** an integer literal the reader cannot hold
+  exactly (beyond 2^53) makes the whole model UNKNOWN rather than answered
+  with a rounded bound — the rounding happens at *read* time, so no lane can
+  recover it afterwards (MINIZINC_ANALYSIS §11.4).
 - Mechanical diff of stdlib predicate inventory vs handled set; close the
   cheap gaps first (string/of-predicate-only variants, `among` families on
   bool, `arg_sort`, `sliding_sum` variants, set-domain elements where
@@ -777,6 +781,13 @@ the way the community measures.
   reason" regenerated from code, not by hand.
 
 ### 11.3 Search annotations & `-f`
+- **Today (2026-11-25):** the solve item's annotation is *parsed* and its
+  objective is read (`solve :: int_search(...) minimize e;` used to drop the
+  objective entirely and answer a maximization model with an arbitrary
+  witness — fixed, MINIZINC_ANALYSIS §11.7), but the strategy itself is not
+  implemented: the engine has no LCG, no restarts and no per-lane decision
+  strategy, so an annotation is reported on stderr as ignored. `-f` remains an
+  accepted no-op.
 - Honor `int_search`/`bool_search`/`seq_search` variable orders and
   indomain strategies (map to CP/MIP branching hints); give `-f` (free
   search) a real, documented policy instead of today's accepted-no-op.

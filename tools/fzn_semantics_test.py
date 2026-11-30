@@ -1474,6 +1474,21 @@ def test_solve_annotations() -> None:
         """
     )
     require("x = 5;" in out, f"annotated float objective (MIP lane) lost:\n{out}")
+    # chained annotations, and a bool_search over the bool lane
+    out = run_model(
+        """
+        var 0..5: x :: output_var;
+        solve :: int_search([x], first_fail, indomain_min, complete) :: restart_luby(50) maximize x;
+        """
+    )
+    require("x = 5;" in out, f"chained annotations lost the objective:\n{out}")
+    out = run_model(
+        """
+        var bool: b :: output_var;
+        solve :: bool_search([b], input_order, indomain_max, complete) maximize b;
+        """
+    )
+    require("b = true;" in out, f"annotated bool maximize:\n{out}")
     # ... and the ignored strategy is reported rather than swallowed
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
         f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"
