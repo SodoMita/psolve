@@ -120,12 +120,14 @@ def run_psolve(solver, path, tmo, repeat=1):
         t0 = time.time()
         try:
             r = subprocess.run([solver, "-s", "-n", "100000000", path],
-                               capture_output=True, text=True, timeout=tmo)
+                               capture_output=True, text=True, timeout=tmo,
+                               env=dict(os.environ, PSOLVE_SAT_TRACE="1"))
         except subprocess.TimeoutExpired:
             return None, "TIMEOUT", None
         dt = time.time() - t0
         if best is None or dt < best:
             best = dt
+            run_psolve.cdcl = "sat-cdcl" in r.stderr
             best_v, best_n = None, None
             out = r.stdout
             if "UNSATISFIABLE" in out:
@@ -168,8 +170,9 @@ def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1):
     write_fzn(cl, nv, "/tmp/sat_gap_%s.fzn" % name)
     path = "/tmp/sat_gap_%s.fzn" % name
     dt, verdict, nodes = run_psolve(solver, path, tmo, repeat)
+    cdcl = bool(getattr(run_psolve, "cdcl", False))
     row = {"name": name, "vars": nv, "cls": len(cl),
-           "ps": dt, "pv": verdict, "pn": nodes}
+           "ps": dt, "pv": verdict, "pn": nodes, "cdcl": cdcl}
     if Cadical153 is not None:
         try:
             d2, v2, dec = run_pysat(Cadical153, cl, tmo)
@@ -188,6 +191,8 @@ def bench(solver, name, cl, nv, tmo, rows, floor=0.0, repeat=1):
     line = "%-16s vars=%4d cls=%5d  psolve=%10s %-7s nodes=%-8s" % (
         name, nv, len(cl), p, row["pv"],
         "-" if row["pn"] is None else row["pn"])
+    if row.get("ps") and not row.get("cdcl"):
+        line += "   [FALLBACK LANE: the CDCL core declined this model]"
     if row.get("cadu"):
         net = max(row["ps"] - floor, 0.0) if row["ps"] else None
         line += "  cadical=%7.2fms %-5s dec=%-7d ratio=%7.1fx net=%6.1fx" % (

@@ -896,9 +896,14 @@ constant `x` over variable and parameter sets, `_reif`, array elements,
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
 (two-watched-literal propagation, VSIDS with phase saving, 1-UIP learning with
 minimisation, LBD restarts, tiered clause-DB reduction) and `fz_sat_try` routes
-every pure-CNF model to it -- all decision variables Boolean, every constraint
-a two-argument `bool_clause`, `solve satisfy`, no `-a`.  Models it declines keep
-the previous behaviour (CP engine, then LP-based MIP).
+every pure Boolean model to it -- all decision variables Boolean, every
+constraint one of `bool_clause`, `bool_clause_reif`, `bool_not`,
+`bool_and/or/xor`, `array_bool_and/or/xor`, `bool_eq/ne/le/lt/ge/gt` (and their
+`_reif` forms, plus the `int_*` comparisons when every variable is Boolean),
+`solve satisfy`, no `-a`.  Each of those is encoded to CNF by forbidding the
+assignments it excludes; models it declines keep the previous behaviour (CP
+engine, then LP-based MIP).  `bool_lin_eq/le` cardinality rows are the Boolean
+vocabulary this lane still hands to the CP/MIP lanes.
 
 Measured against CaDiCaL 1.5.3 on the standard families, the gap on clause
 search went from 10³-10⁴x to a small constant factor: random 3-SAT 0.7x-8x

@@ -6150,14 +6150,167 @@ static void fz_solution_cb(const double *x, double obj, void *user_data)
 /* Pure-CNF models go to the CDCL core                                 */
 /* ------------------------------------------------------------------ */
 
-/* A model is "pure CNF" when every decision variable is Boolean and every
-   constraint is a two-argument `bool_clause`.  Those are exactly the models a
+/* A model is "pure Boolean" when every decision variable is Boolean and every
+   constraint is one of the connectives below.  Those are exactly the models a
    conflict-driven clause-learning solver is good at, and both other lanes are
-   far behind on them: the CP engine propagates by rescanning every clause and
-   copies the domains per branch (no learning, no restarts), and the LP/MIP
+   far behind on them: the CP engine propagates by rescanning every constraint
+   and copies the domains per branch (no learning, no restarts), and the LP/MIP
    lane solves a simplex relaxation per node (docs/SAT_GAP.md measures both:
-   10x-10^4x against CaDiCaL on random 3-SAT).  Returns 1 when it produced a
-   verdict, 0 to let the other lanes run. */
+   10x-10^4x against CaDiCaL on random 3-SAT).
+
+   Each connective is translated to CNF by *forbidding* assignments: for a
+   constraint over operands o_1..o_k, every assignment the constraint excludes
+   becomes one clause made of the negated operand values.  Operands are single
+   Boolean variables (a literal) or Boolean constants, so the same routine
+   encodes an n-ary clause, a reified relation and an n-ary AND/OR, and the
+   constant cases (a satisfied clause, an unsatisfiable one) fall out of the
+   simplification instead of needing their own paths.  Returns 1 when it
+   produced a verdict, 0 to let the other lanes run. */
+
+#define SATC_MAXLIT 256    /* operands of one forbidden assignment (a whole clause) */
+#define SATC_XORCAP 8      /* array_bool_xor is enumerated, so it is capped */
+
+/* A Boolean operand: a constant 0/1, or a literal as +-(var+1). */
+typedef struct { int is_const; int c; int lit; } SatOperand;
+
+/* The clause set being built, before it is handed to the core. */
+typedef struct { int **cls; int *cln; int ncl, cap; int unsat; } SatCnf;
+
+static void satc_init(SatCnf*cnf){ cnf->cls=NULL; cnf->cln=NULL; cnf->ncl=0;
+    cnf->cap=64; cnf->unsat=0;
+    cnf->cls=(int**)psolve_malloc((size_t)cnf->cap*sizeof(int*));
+    cnf->cln=(int*)psolve_malloc((size_t)cnf->cap*sizeof(int)); }
+static void satc_free(SatCnf*cnf){ for(int i=0;i<cnf->ncl;i++)psolve_free(cnf->cls[i]);
+    psolve_free(cnf->cls); psolve_free(cnf->cln); cnf->cls=NULL; cnf->cln=NULL; }
+static void satc_add(SatCnf*cnf,const int*lits,int n){
+    if(cnf->unsat||n<=0){ if(n<=0)cnf->unsat=1; return; }
+    if(cnf->ncl==cnf->cap){
+        cnf->cap*=2;
+        cnf->cls=(int**)psolve_realloc((void**)&cnf->cls,(size_t)cnf->cap*sizeof(int*));
+        cnf->cln=(int*)psolve_realloc((void**)&cnf->cln,(size_t)cnf->cap*sizeof(int));
+    }
+    int *copy=(int*)psolve_malloc((size_t)n*sizeof(int));
+    memcpy(copy,lits,(size_t)n*sizeof(int));
+    cnf->cls[cnf->ncl]=copy; cnf->cln[cnf->ncl]=n; cnf->ncl++;
+}
+
+/* Forbid the assignment ops[i] == vals[i] for all i.  The clause is the
+   disjunction of "ops[i] != vals[i]": for a constant operand that disjunct is
+   either false (operand equals the forbidden value, so the literal is dropped)
+   or true (the whole clause is trivially satisfied and nothing is emitted). */
+static void satc_forbid(SatCnf*cnf,const SatOperand*ops,const int*vals,int n){
+    int lits[SATC_MAXLIT+1]; int k=0;
+    for(int i=0;i<n;i++){
+        if(ops[i].is_const){
+            if(ops[i].c!=vals[i]) return;         /* clause satisfied */
+            continue;                             /* literal is false: drop it */
+        }
+        lits[k++] = vals[i] ? -(ops[i].lit) : ops[i].lit;
+    }
+    satc_add(cnf,lits,k);
+}
+
+/* Parse one scalar Boolean operand.  Returns 0 on success, -1 when the term is
+   not a Boolean variable or constant (then the lane declines). */
+static int satc_operand(FZModel*m,const char*arg,SatOperand*op){
+    Lin l;
+    if(parse_lin(m,arg,&l)!=0) return -1;
+    int rc=-1;
+    if(l.n==0){
+        if(fabs(l.constant)<=1e-12){ op->is_const=1; op->c=0; op->lit=0; rc=0; }        /* TOLSHEET TOL-FZN-SATCL */
+        else if(fabs(l.constant-1.0)<=1e-12){ op->is_const=1; op->c=1; op->lit=0; rc=0; }  /* TOLSHEET TOL-FZN-SATCL */
+    } else if(l.n==1&&fabs(l.constant)<=1e-12&&fabs(l.coef[0]-1.0)<=1e-12){             /* TOLSHEET TOL-FZN-SATCL */
+        op->is_const=0; op->c=0; op->lit=l.idx[0]+1; rc=0;
+    } else if(l.n==1&&fabs(l.constant-1.0)<=1e-12&&fabs(l.coef[0]+1.0)<=1e-12){         /* TOLSHEET TOL-FZN-SATCL */
+        op->is_const=0; op->c=0; op->lit=-(l.idx[0]+1); rc=0;      /* 1 - x  ==  not x */
+    }
+    lin_free(&l);
+    return rc;
+}
+
+/* relation codes: 0 ==, 1 !=, 2 <=, 3 <, 4 >=, 5 > */
+static int satc_rel(int rel,int i,int j){
+    switch(rel){
+    case 0: return i==j; case 1: return i!=j;
+    case 2: return i<=j; case 3: return i<j;
+    case 4: return i>=j; default: return i>j;
+    }
+}
+
+/* comparison predicates, plain and reified (int_* only reaches this lane when
+   all variables are Boolean, so int_eq on two bools *is* bool_eq) */
+static int fz_satc_rel_code(const char*p){
+    static const struct { const char*name; int code; } tab[]={
+        {"bool_eq",0},{"bool_eq_reif",0},{"int_eq",0},{"int_eq_reif",0},
+        {"bool_ne",1},{"bool_ne_reif",1},{"int_ne",1},{"int_ne_reif",1},
+        {"bool_le",2},{"bool_le_reif",2},{"int_le",2},{"int_le_reif",2},
+        {"bool_lt",3},{"bool_lt_reif",3},{"int_lt",3},{"int_lt_reif",3},
+        {"bool_ge",4},{"bool_ge_reif",4},{"int_ge",4},{"int_ge_reif",4},
+        {"bool_gt",5},{"bool_gt_reif",5},{"int_gt",5},{"int_gt_reif",5},
+        {NULL,0} };
+    for(int i=0;tab[i].name;i++) if(!strcmp(p,tab[i].name)) return tab[i].code;
+    return -1;
+}
+static int fz_satc_neg_rel(int rel){                 /* the negated relation */
+    switch(rel){ case 0: return 1; case 1: return 0;
+                 case 2: return 5; case 3: return 4;
+                 case 4: return 3; default: return 2; }
+}
+
+/* An array argument can be written as the empty literal `[]` (MiniZinc does
+   emit it, e.g. `bool_clause_reif([x], [], b)`); parse_array() rejects that
+   shape, so the lane recognizes it directly instead of declining the model. */
+static int fz_satc_empty_array(const char*s){
+    while(*s==' '||*s=='\t')s++;
+    if(*s++!='[')return 0;
+    while(*s==' '||*s=='\t')s++;
+    if(*s++!=']')return 0;
+    while(*s==' '||*s=='\t')s++;
+    return *s=='\0';
+}
+
+/* Every predicate this lane can encode.  An explicit name check per predicate
+   (no prefix matching): anything not listed here keeps the CP/LP lanes. */
+static int fz_satc_pred(const char*p){
+    static const char*ok[]={
+        "bool_clause","bool_clause_reif","bool_not","bool_and","bool_or","bool_xor",
+        "array_bool_and","array_bool_or","array_bool_xor",NULL };
+    for(int i=0;ok[i];i++) if(!strcmp(p,ok[i])) return 1;
+    return fz_satc_rel_code(p)>=0;
+}
+
+
+/* Encode `rel(a,b)`, or `r <-> rel(a,b)` when reif is present. */
+static void satc_rel2(SatCnf*cnf,const SatOperand*a,const SatOperand*b,int rel,int reif_lit){
+    SatOperand ops[3]; int vals[3];
+    ops[0]=*a; ops[1]=*b;
+    ops[2].is_const=0; ops[2].c=0; ops[2].lit=reif_lit;
+    for(int i=0;i<2;i++) for(int j=0;j<2;j++){
+        int holds=satc_rel(rel,i,j);
+        vals[0]=i; vals[1]=j;
+        if(!reif_lit){
+            if(!holds) satc_forbid(cnf,ops,vals,2);
+        } else {
+            /* r -> rel: forbid rel==true with r==0; rel -> r: forbid rel==false
+               with r==1.  Both are single forbidden assignments. */
+            vals[2]= holds?0:1;
+            satc_forbid(cnf,ops,vals,3);
+        }
+    }
+}
+
+/* Truth table of a 2-in-2-out connective: `b` is the third operand. */
+static void satc_conn2(SatCnf*cnf,const SatOperand*x,const SatOperand*y,
+                       const SatOperand*b,int op /* 0 and, 1 or, 2 xor */){
+    SatOperand ops[3]; ops[0]=*x; ops[1]=*y; ops[2]=*b;
+    int vals[3];
+    for(int i=0;i<2;i++) for(int j=0;j<2;j++){
+        int want = op==0 ? (i&&j) : op==1 ? (i||j) : (i^j);
+        vals[0]=i; vals[1]=j; vals[2]= want?0:1;
+        satc_forbid(cnf,ops,vals,3);
+    }
+}
+
 static int fz_sat_try(const FZModel*m,FZSolution*sol)
 {
     if(!m||!sol)return 0;
@@ -6170,62 +6323,177 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         if(decl->kind!=FZ_K_BOOL)return 0;
     }
     for(FZConstr*c=m->constr;c;c=c->next)
-        if(strcmp(c->pred,"bool_clause")!=0)return 0;
+        if(!fz_satc_pred(c->pred))return 0;
 
     /* ---- build the clause set ------------------------------------- */
-    int ncl=0,cap=64,unsat=0,fail=0;
-    int **cls=(int**)psolve_malloc((size_t)cap*sizeof(int*));
-    int *cln=(int*)psolve_malloc((size_t)cap*sizeof(int));
-    for(FZConstr*c=m->constr;c&&!fail&&!unsat;c=c->next){
-        if(c->nargs<2){fail=1;break;}
-        Lin*pa;int np; Lin*na;int ng;
-        if(parse_array((FZModel*)m,c->args[0],&pa,&np)!=0){fail=1;break;}
-        if(parse_array((FZModel*)m,c->args[1],&na,&ng)!=0){free_lins(pa,np);fail=1;break;}
-        int *lits=(int*)psolve_malloc((size_t)(np+ng?np+ng:1)*sizeof(int));
-        int k=0,settled=0,bad=0;
-        for(int i=0;i<np&&!bad;i++){
-            if(pa[i].n==1&&fabs(pa[i].coef[0]-1.0)<=1e-12&&fabs(pa[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
-                lits[k++]=pa[i].idx[0]+1;
-            } else if(pa[i].n==0){
-                if(pa[i].constant!=0.0)settled=1;
-            } else bad=1;
+    SatCnf cnf; satc_init(&cnf);
+    int fail=0;
+    for(FZConstr*c=m->constr;c&&!fail&&!cnf.unsat;c=c->next){
+        const char*p=c->pred;
+        if(fz_satc_rel_code(p)>=0){                      /* x R y  /  x R y <-> b */
+            int rel=fz_satc_rel_code(p);
+            SatOperand a,b,bb;
+            if(c->nargs<2){fail=1;break;}
+            if(satc_operand((FZModel*)m,c->args[0],&a)!=0){fail=1;break;}
+            if(satc_operand((FZModel*)m,c->args[1],&b)!=0){fail=1;break;}
+            int reif=0;
+            if(c->nargs>=3){
+                if(satc_operand((FZModel*)m,c->args[2],&bb)!=0){fail=1;break;}
+                if(bb.is_const){                         /* r is constant: fold it */
+                    if(!bb.c) rel=fz_satc_neg_rel(rel);
+                } else reif=bb.lit;
+            }
+            satc_rel2(&cnf,&a,&b,rel,reif);
+            continue;
         }
-        for(int i=0;i<ng&&!bad;i++){
-            if(na[i].n==1&&fabs(na[i].coef[0]-1.0)<=1e-12&&fabs(na[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
-                lits[k++]=-(na[i].idx[0]+1);
-            } else if(na[i].n==0){
-                if(na[i].constant==0.0)settled=1;
-            } else bad=1;
+        if(!strcmp(p,"bool_not")){
+            SatOperand a,b;
+            if(c->nargs<2||satc_operand((FZModel*)m,c->args[0],&a)!=0||
+               satc_operand((FZModel*)m,c->args[1],&b)!=0){fail=1;break;}
+            satc_rel2(&cnf,&a,&b,1/*!=*/,0);
+            continue;
         }
-        free_lins(pa,np);free_lins(na,ng);
-        if(bad){psolve_free(lits);fail=1;break;}
-        if(settled){psolve_free(lits);continue;}     /* trivially true */
-        if(k==0){psolve_free(lits);unsat=1;break;}   /* empty clause */
-        if(ncl==cap){
-            cap*=2;
-            cls=(int**)psolve_realloc((void**)&cls,(size_t)cap*sizeof(int*));
-            cln=(int*)psolve_realloc((void**)&cln,(size_t)cap*sizeof(int));
+        if(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")){
+            SatOperand x,y,b;
+            int op=!strcmp(p,"bool_and")?0:!strcmp(p,"bool_or")?1:2;
+            if(c->nargs<3||satc_operand((FZModel*)m,c->args[0],&x)!=0||
+               satc_operand((FZModel*)m,c->args[1],&y)!=0||
+               satc_operand((FZModel*)m,c->args[2],&b)!=0){fail=1;break;}
+            satc_conn2(&cnf,&x,&y,&b,op);
+            continue;
         }
-        cls[ncl]=lits;cln[ncl]=k;ncl++;
+        if(!strcmp(p,"array_bool_and")||!strcmp(p,"array_bool_or")||!strcmp(p,"array_bool_xor")){
+            int isand=!strcmp(p,"array_bool_and"), isor=!strcmp(p,"array_bool_or");
+            if(c->nargs<(isor||isand?2:1)){fail=1;break;}   /* array_bool_xor has no result arg */
+            Lin*arr=NULL;int an=0;
+            if(fz_satc_empty_array(c->args[0])) an=0;
+            else if(parse_array((FZModel*)m,c->args[0],&arr,&an)!=0){fail=1;break;}
+            SatOperand ops[SATC_MAXLIT+1]; int vals[SATC_MAXLIT+1]; int k=0;
+            for(int i=0;i<an&&!fail;i++){
+                SatOperand op;
+                Lin*li=&arr[i];
+                /* reuse the scalar path by round-tripping through a Lin */
+                if(li->n==0){
+                    if(fabs(li->constant)<=1e-12){op.is_const=1;op.c=0;op.lit=0;}            /* TOLSHEET TOL-FZN-SATCL */
+                    else if(fabs(li->constant-1.0)<=1e-12){op.is_const=1;op.c=1;op.lit=0;}     /* TOLSHEET TOL-FZN-SATCL */
+                    else fail=1;
+                } else if(li->n==1&&fabs(li->constant)<=1e-12&&fabs(li->coef[0]-1.0)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
+                    op.is_const=0;op.c=0;op.lit=li->idx[0]+1;
+                } else fail=1;
+                if(!fail&&k<SATC_MAXLIT) ops[k++]=op;
+                else if(!fail) fail=1;                        /* array too long for one clause */
+            }
+            if(arr)free_lins(arr,an);
+            if(fail)break;
+            if(isor||isand){
+                /* b <-> OR(xs): (xi -> b) one clause each, plus (b -> OR xs).
+                   b <-> AND(xs): (b -> xi) one clause each, plus (AND xs -> b).
+                   The per-element clauses are two-operand forbids on purpose:
+                   writing them as "xi==v with every other element==w" would
+                   also constrain the other elements, which is both weaker than
+                   the equivalence and wrong as soon as an element is a
+                   constant. */
+                SatOperand bb;
+                if(satc_operand((FZModel*)m,c->args[1],&bb)!=0){fail=1;break;}
+                for(int i=0;i<k;i++){
+                    SatOperand pair[2]; int pv[2];
+                    pair[0]=ops[i]; pair[1]=bb;
+                    if(isor){ pv[0]=1; pv[1]=0; }        /* forbid (xi==1, b==0) */
+                    else    { pv[0]=0; pv[1]=1; }        /* forbid (xi==0, b==1) */
+                    satc_forbid(&cnf,pair,pv,2);
+                }
+                ops[k]=bb;
+                for(int i=0;i<k;i++) vals[i]=isor?0:1;
+                vals[k]=isor?1:0;                        /* OR: b==1 with no xs; AND: b==0 with all xs */
+                satc_forbid(&cnf,ops,vals,k+1);
+            } else {
+                /* array_bool_xor(xs): odd parity.  Enumerated, so it is capped:
+                   past the cap the lane declines and the CP engine answers. */
+                if(k>SATC_XORCAP){fail=1;break;}
+                for(int mask=0;mask<(1<<k);mask++){
+                    int pc=0; for(int i=0;i<k;i++) if(mask&(1<<i)) pc++;
+                    if(pc&1) continue;                       /* odd parity: allowed */
+                    for(int i=0;i<k;i++) vals[i]=(mask>>i)&1;
+                    satc_forbid(&cnf,ops,vals,k);
+                }
+            }
+            continue;
+        }
+        if(!strcmp(p,"bool_clause")||!strcmp(p,"bool_clause_reif")){
+            if(c->nargs<2){fail=1;break;}
+            Lin*pa=NULL;int np=0; Lin*na=NULL;int ng=0;
+            if(fz_satc_empty_array(c->args[0])) np=0;
+            else if(parse_array((FZModel*)m,c->args[0],&pa,&np)!=0){fail=1;break;}
+            if(fz_satc_empty_array(c->args[1])) ng=0;
+            else if(parse_array((FZModel*)m,c->args[1],&na,&ng)!=0){if(pa)free_lins(pa,np);fail=1;break;}
+            SatOperand ops[SATC_MAXLIT+1]; int vals[SATC_MAXLIT+1]; int k=0;
+            for(int i=0;i<np&&!fail;i++){
+                SatOperand op;
+                if(pa[i].n==1&&fabs(pa[i].coef[0]-1.0)<=1e-12&&fabs(pa[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
+                    op.is_const=0;op.c=0;op.lit=pa[i].idx[0]+1;
+                } else if(pa[i].n==0){ op.is_const=1;op.c=pa[i].constant!=0.0;op.lit=0;
+                    if(fabs(pa[i].constant)>1e-12&&fabs(pa[i].constant-1.0)>1e-12)fail=1;      /* TOLSHEET TOL-FZN-SATCL */
+                } else fail=1;
+                if(!fail&&k<SATC_MAXLIT) ops[k++]=op; else if(!fail) fail=1;
+            }
+            for(int i=0;i<ng&&!fail;i++){
+                SatOperand op;
+                if(na[i].n==1&&fabs(na[i].coef[0]-1.0)<=1e-12&&fabs(na[i].constant)<=1e-12){  /* TOLSHEET TOL-FZN-SATCL */
+                    op.is_const=0;op.c=0;op.lit=-(na[i].idx[0]+1);
+                } else if(na[i].n==0){ op.is_const=1;op.c=na[i].constant==0.0;op.lit=0;
+                    if(fabs(na[i].constant)>1e-12&&fabs(na[i].constant-1.0)>1e-12)fail=1;      /* TOLSHEET TOL-FZN-SATCL */
+                } else fail=1;
+                if(!fail&&k<SATC_MAXLIT) ops[k++]=op; else if(!fail) fail=1;
+            }
+            if(pa)free_lins(pa,np);
+            if(na)free_lins(na,ng);
+            if(fail)break;
+            /* the clause is false exactly when every positive literal is 0 and
+               every negative one is 1 (a negative literal is stored as -x, so
+               forbidding its value 0 means forbidding x == 1) */
+            for(int i=0;i<k;i++) vals[i]=0;
+            if(c->nargs>=3){
+                SatOperand bb;
+                if(satc_operand((FZModel*)m,c->args[2],&bb)!=0){fail=1;break;}
+                if(bb.is_const){
+                    if(bb.c){ satc_forbid(&cnf,ops,vals,k); }    /* b == 1: the clause must hold */
+                    else {                                       /* b == 0: the clause must fail,
+                                                                    so every literal is forced false */
+                        for(int i=0;i<k;i++){ int one=1; satc_forbid(&cnf,&ops[i],&one,1); }
+                    }
+                    continue;
+                }
+                /* b <-> clause: b == 1 forces the clause (one clause over every
+                   literal), and the clause being false forces b == 0 (one
+                   two-operand clause per literal -- not "this literal is true
+                   while all the others are too", which would be far weaker) */
+                ops[k]=bb; vals[k]=1; satc_forbid(&cnf,ops,vals,k+1);
+                for(int i=0;i<k;i++){
+                    SatOperand pair[2]; int pv[2];
+                    pair[0]=ops[i]; pv[0]=1; pair[1]=bb; pv[1]=0;
+                    satc_forbid(&cnf,pair,pv,2);
+                }
+            } else {
+                satc_forbid(&cnf,ops,vals,k);
+            }
+            continue;
+        }
+        fail=1;                                          /* unreachable: gated above */
     }
-    if(fail){
-        for(int i=0;i<ncl;i++)psolve_free(cls[i]);
-        psolve_free(cls);psolve_free(cln);
-        return 0;
-    }
+    if(fail){ satc_free(&cnf); return 0; }
 
     /* ---- solve ---------------------------------------------------- */
     SatSolver *sat=sat_new(m->nvars);
-    for(int i=0;i<ncl;i++)sat_add_clause(sat,cls[i],cln[i]);
-    int verdict=unsat?0:sat_solve(sat);
+    for(int i=0;i<cnf.ncl;i++)sat_add_clause(sat,cnf.cls[i],cnf.cln[i]);
+    int verdict=cnf.unsat?0:sat_solve(sat);
     if(verdict==1){
         /* Never print a model this bridge has not re-checked itself: the
            witness is validated against the clause set built above, and any
            mismatch declines to the other lanes instead of printing it. */
-        for(int i=0;i<ncl&&verdict==1;i++){
+        for(int i=0;i<cnf.ncl&&verdict==1;i++){
             int ok=0;
-            for(int j=0;j<cln[i]&&!ok;j++){
-                int l=cls[i][j];
+            for(int j=0;j<cnf.cln[i]&&!ok;j++){
+                int l=cnf.cls[i][j];
                 int val=sat_model_value(sat,(l>0?l:-l)-1);
                 if((l>0)==(val!=0))ok=1;
             }
@@ -6248,9 +6516,11 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         sol->node_limit=0;
         handled=1;
     }
+    if(handled&&getenv("PSOLVE_SAT_TRACE"))
+        fprintf(stderr,"sat-cdcl %s clauses=%d vars=%d dec=%ld\n",
+                verdict==1?"SAT":"UNSAT",cnf.ncl,m->nvars,sat_decisions(sat));
     sat_free(sat);
-    for(int i=0;i<ncl;i++)psolve_free(cls[i]);
-    psolve_free(cls);psolve_free(cln);
+    satc_free(&cnf);
     return handled;
 }
 

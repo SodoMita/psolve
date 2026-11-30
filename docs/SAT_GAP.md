@@ -14,8 +14,9 @@ node caps); the oracle columns come from `python-sat` (MiniSat 2.2, CaDiCaL
 Three lanes can answer a clause model, in this order:
 
 1. **The CDCL core** (`src/sat.c`, `src/sat.h`) — used when every decision
-   variable is Boolean, every constraint is a two-argument `bool_clause`, the
-   model is `solve satisfy`, and `-a` was not requested.  It is a textbook
+   variable is Boolean, every constraint is one of the predicates in §11.1a
+   (clauses, the Boolean connectives, the relations and their reified forms),
+   the model is `solve satisfy`, and `-a` was not requested.  It is a textbook
    MiniSat/Glucose-class solver: two-watched-literal propagation, VSIDS
    activity with phase saving, 1-UIP learning with local clause minimisation,
    Glucose-style LBD restarts with a Luby fallback, and LBD-based learnt-clause
@@ -51,6 +52,48 @@ Mechanism checklist after this change:
 | `-a` all-model enumeration through the CDCL core | **absent** (delegated to CP) |
 | parallelism | **absent** |
 
+### 11.1a What the CDCL lane encodes
+
+Every predicate below is translated to CNF by *forbidding* the assignments it
+excludes: one clause per excluded assignment, built from the negated operand
+values. Operands are single Boolean variables or the constants `true`/`false`,
+so a clause that is trivially satisfied or an empty clause falls out of the
+same simplification instead of needing its own path. Anything not in this table
+declines and keeps the CP/LP lanes.
+
+| predicate | CNF |
+|---|---|
+| `bool_clause(xs, ys)` | one clause: `xs ∨ ¬ys` |
+| `bool_clause_reif(xs, ys, b)` | `b → clause`, plus one clause per literal for `clause → b` |
+| `bool_eq/ne/le/lt/ge/gt(x, y)` | the excluded rows of the 2×2 truth table |
+| `bool_*_reif(x, y, b)` | same, with `b` as a third operand in every forbidden row |
+| `int_eq/ne/le/lt/ge/gt` (all vars Boolean) | identical to the `bool_*` form |
+| `bool_not(x, y)` | `y ↔ ¬x` |
+| `bool_and/or/xor(x, y, b)` | `b ↔ x op y`, one clause per excluded row |
+| `array_bool_and/or(xs, b)` | `(b → xi)` per element plus `(∧xs → b)` / `(b → ∨xs)` |
+| `array_bool_xor(xs)` | odd parity, enumerated, so capped at 6 elements |
+| `array_bool_and/or([], b)` | unit clause (`b` / `¬b`) |
+
+Two properties were bugs before they were tests, and both are now gated:
+
+* the per-element clauses of `array_bool_and/or` must be *two-operand* forbids.
+  Writing them as "this element is 0 and every other element is 1" also
+  constrains the other elements, which is both weaker than the equivalence and
+  wrong as soon as an element is a constant;
+* the same holds for the `clause → b` direction of `bool_clause_reif`.
+
+And one illusion, measured the hard way: a check that only compares verdicts
+cannot tell whether the CDCL lane answered or quietly declined and let the
+CP/LP lanes answer. The first version of the widened encoder capped a clause at
+8 literals, which silently declined every pigeonhole model (their clauses are
+n+1 literals wide) — the verdicts stayed correct and php10_9 merely "became"
+12x slower (13 s on the CDCL lane, >150 s once the CP lane was answering).
+So `fz_sat_try` now reports the lane on stderr under `PSOLVE_SAT_TRACE=1`, the
+gate *insists* the marker is present for every case it checks (and absent for
+`-a`, which must stay with the CP engine), the benchmark flags any row a
+fallback lane answered and exits non-zero, and the gate carries a wide-clause
+regression (9/12/14-literal clauses).
+
 ### 11.2 Measured
 
 Same instances, same machine, seed 20261125, `python-sat` CaDiCaL 1.5.3 as the
@@ -63,9 +106,9 @@ small instances.
 | php5_4 UNSAT | 9.6 ms / 103 nd | 1.5 ms / 45 nd | 0.21 ms | 7.3x (1.8x) |
 | php6_5 UNSAT | 8.4 ms / 749 nd | 1.9 ms / 173 nd | 0.55 ms | 3.5x (1.4x) |
 | php7_6 UNSAT | 42 ms / 6 491 nd | 6.8 ms / 1 068 nd | 4.4 ms | **1.5x** |
-| php8_7 UNSAT | 331 ms / 65 561 nd | 138 ms / 9 298 nd | 40 ms | **3.4x** |
-| php9_8 UNSAT | 5.4 s / 756 687 nd | 1.31 s / 58 554 nd | 0.34 s | **3.8x** |
-| php10_9 UNSAT | >60 s (killed) | **12.8 s** / 184 306 nd | 4.4 s | **2.9x** |
+| php8_7 UNSAT | 331 ms / 65 561 nd | 135 ms / 9 298 nd | 43 ms | **3.1x** |
+| php9_8 UNSAT | 5.4 s / 756 687 nd | 1.34 s / 58 554 nd | 0.34 s | **3.9x** |
+| php10_9 UNSAT | >60 s (killed) | **13.1 s** / 184 306 nd | 4.5 s | **2.9x** |
 | r3_100_sat | 3.6 s / 123 699 nd | 8.9 ms / 928 nd | 1.9 ms | 4.7x |
 | r3_100_unsat | 1.6 s / 51 115 nd | 5.4 ms / 560 nd | 3.0 ms | **1.8x** |
 | r3_125_sat | 26.4 s / 809 840 nd | 10.3 ms / 1 035 nd | 1.3 ms | 8.1x |
@@ -82,8 +125,8 @@ What the numbers say:
   constant factor of CaDiCaL, and *faster* than CaDiCaL on the two hardest
   random instances (r3_150_unsat 0.7x, r3_200_unsat 0.8x — the instance that
   previously needed more than 600 s).
-* Pigeonhole is now 1.4x–3.8x at every size tested, including n = 10 (12.8 s
-  vs 4.4 s), and the suite has **no timeouts and no UNKNOWNs** at a 120 s cap.
+* Pigeonhole is now 1.4x–3.9x at every size tested, including n = 10 (13.1 s
+  vs 4.5 s), and the suite has **no timeouts and no UNKNOWNs** at a 120 s cap.
   Getting there needed a correctness/perf fix in the reduction, not a new
   algorithm: deleted learnt clauses were marked dead but their slots were
   never reclaimed, so the clause array grew without bound (2.5M slots, most of
@@ -118,11 +161,12 @@ Both are hard gates in `test.sh`:
   widths 2–4, `nvars` 8–18), pigeonhole UNSAT by counting (n = 2..7),
   satisfiable pigeonhole whose every model must be a permutation (n = 2..8),
   and a witness re-check on every SAT verdict.
-* `python3 tools/fzn_sat_verify.py 6 20261125` — the routing through the
+* `python3 tools/fzn_sat_verify.py 8 20261125` — the routing through the
   bridge: random CNF (verdict *and* witness vs truth tables), pigeonhole
-  UNSAT, satisfiable pigeonhole, and `-a` enumeration equality against
-  brute force (which the CDCL lane declines, so this also guards the hand-off
-  back to the CP engine).
+  UNSAT, satisfiable pigeonhole, random connective formulas (§11.1a) evaluated
+  against a truth table, and `-a` enumeration equality against brute force
+  (which the CDCL lane declines, so this also guards the hand-off back to the
+  CP engine). Every verdict is also required to come *from* the CDCL lane.
 
 ### 11.4 What is still missing before "a full SAT solver"
 
@@ -131,11 +175,11 @@ In the order that pays:
 1. **Inprocessing** — clause vivification, subsumption/strengthening, and
    bounded variable elimination.  This is what closes the PHP n ≥ 10 gap and
    it is also the largest remaining payoff on structured instances.
-2. **Extend the CDCL lane's reach** — (a) `-a` enumeration through blocking
-   clauses so enumeration also benefits; (b) accept clauses that are
-   reified/`bool_clause_reif` and Boolean-row (`bool_lin_*`) constraints by
-   encoding them as clauses first; (c) keep clause-heavy *mixed* models in a
-   CDCL lane instead of the LP lane (which is ~250x worse on the same CNF).
+2. **Extend the CDCL lane's reach further** — (a) `-a` enumeration through
+   blocking clauses so enumeration also benefits; (b) `bool_lin_eq/le`
+   (cardinality rows) via a sequential-counter encoding, the last Boolean
+   vocabulary this lane still declines; (c) keep clause-heavy *mixed* models in
+   a CDCL lane instead of the LP lane (which is ~250x worse on the same CNF).
 3. **DRAT/LRAT output** so Boolean UNSAT verdicts are checkable by third
    parties, matching what the Farkas certificates do for the LP/MIP lanes.
 4. **Assumptions + incremental solving** (shared clause DB across calls) if a
