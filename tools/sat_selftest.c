@@ -3,7 +3,9 @@
  * Three independent oracles, none of which shares code with src/sat.c:
  *   1. exhaustive truth tables for every assignment (small instances);
  *   2. pigeonhole PHP(n+1,n), unsatisfiable by a counting argument, for sizes
- *      where brute force is impossible;
+ *      where brute force is impossible (up to PHP(9,8), whose 55k conflicts
+ *      also force learnt-clause reduction and the clause-array compaction;
+ *      PHP(10,9) is left to tools/sat_gap_bench.py so the gate stays ~1s);
  *   3. the implication-graph-free check that a returned model really satisfies
  *      every clause (catches a "SAT" verdict with a bad witness).
  *
@@ -171,7 +173,10 @@ int main(void)
     printf("  ok\n");
 
     printf("sat_selftest: pigeonhole (counting oracle)\n");
-    for (int n = 2; n <= 7; n++) bad += check_php(n);
+    /* PHP(9,8) crosses the initial db_cap, so it exercises deletion, the
+       clause-array compaction and the reason[]/learnts[] remapping, not just
+       propagation and analysis. */
+    for (int n = 2; n <= 8; n++) bad += check_php(n);
     for (int n = 2; n <= 8; n++) bad += check_sat_php(n);
 
     printf("sat_selftest: %s (%d failures)\n", bad ? "FAIL" : "OK", bad);

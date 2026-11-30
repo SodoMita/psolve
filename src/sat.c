@@ -37,8 +37,15 @@ typedef struct {
     double act;         /* activity (learnt clauses only) */
 } SatClause;
 
+/* One watcher: the clause, plus the literal that was watched *opposite* to
+   this entry (the "blocker").  Propagating through a watch list is the hot
+   loop (>=95% of runtime on pigeonhole), and with the blocker stored inline a
+   satisfied clause costs one array read instead of a cache-missing load of
+   the clause header and its first two literals. */
+typedef struct { int ci; int blk; } SatWatch;
+
 typedef struct {
-    int *v;
+    SatWatch *v;
     int  n;
     int  cap;
 } SatVec;
@@ -75,6 +82,7 @@ struct SatSolver {
     int     nlearnts, learntscap;
     double  cla_inc, cla_decay;
     /* search state */
+    int  db_cap;                /* learnt-clause budget, grows per reduction */
     int  ok;                    /* 0 once an empty clause is derived */
     long decisions, propagations, conflicts, restarts, reductions;
     double lbd_fast, lbd_slow;  /* Glucose-style moving averages of the LBD */
@@ -87,13 +95,15 @@ static int sat_lit_var(int l) { return l >> 1; }
 static int sat_lit_neg(int l) { return l & 1; }
 static int sat_mk_lit(int v, int neg) { return (v << 1) | (neg ? 1 : 0); }
 
-static void sat_vec_push(SatVec *w, int id)
+static void sat_vec_push(SatVec *w, int ci, int blk)
 {
     if (w->n == w->cap) {
         w->cap = w->cap ? w->cap * 2 : 4;
-        w->v = (int *)psolve_realloc((void **)&w->v, (size_t)w->cap * sizeof(int));
+        w->v = (SatWatch *)psolve_realloc((void **)&w->v, (size_t)w->cap * sizeof(SatWatch));
     }
-    w->v[w->n++] = id;
+    w->v[w->n].ci = ci;
+    w->v[w->n].blk = blk;
+    w->n++;
 }
 
 /* value of a literal under the current assignment */
@@ -229,8 +239,8 @@ static int sat_new_clause(SatSolver *s, int size, int learnt)
 static void sat_attach(SatSolver *s, int ci)
 {
     SatClause *c = &s->cs[ci];
-    sat_vec_push(&s->watches[c->lits[0] ^ 1], ci);
-    sat_vec_push(&s->watches[c->lits[1] ^ 1], ci);
+    sat_vec_push(&s->watches[c->lits[0] ^ 1], ci, c->lits[1]);
+    sat_vec_push(&s->watches[c->lits[1] ^ 1], ci, c->lits[0]);
 }
 
 /* Rebuild every watch list from the surviving clauses.  Reduction uses this
@@ -242,8 +252,8 @@ static void sat_rebuild_watches(SatSolver *s)
     for (int i = 0; i < s->ncs; i++) {
         SatClause *c = &s->cs[i];
         if (c->deleted || c->size < 2) continue;
-        sat_vec_push(&s->watches[c->lits[0] ^ 1], i);
-        sat_vec_push(&s->watches[c->lits[1] ^ 1], i);
+        sat_vec_push(&s->watches[c->lits[0] ^ 1], i, c->lits[1]);
+        sat_vec_push(&s->watches[c->lits[1] ^ 1], i, c->lits[0]);
     }
 }
 
@@ -314,7 +324,12 @@ static int sat_propagate(SatSolver *s)
         int i = 0, j = 0;
         s->propagations++;
         while (i < ws->n) {
-            int ci = ws->v[i++];
+            SatWatch w = ws->v[i++];
+            if (sat_lit_value(s, w.blk) == 1) {     /* blocker true: satisfied */
+                ws->v[j++] = w;
+                continue;
+            }
+            int ci = w.ci;
             SatClause *c = &s->cs[ci];
             if (c->deleted) continue;          /* cannot happen after a rebuild */
             int l0 = c->lits[0], l1 = c->lits[1];
@@ -324,11 +339,11 @@ static int sat_propagate(SatSolver *s)
                 l0 = c->lits[0];
                 l1 = c->lits[1];
             } else if (l1 != fl) {
-                ws->v[j++] = ci;               /* re-watched elsewhere: unaffected */
-                continue;
+                continue;                      /* re-watched elsewhere: unaffected */
             }
             if (sat_lit_value(s, l0) == 1) {   /* the other watch is already true */
-                ws->v[j++] = ci;
+                w.blk = l0;
+                ws->v[j++] = w;
                 continue;
             }
             int k = 2;
@@ -337,11 +352,12 @@ static int sat_propagate(SatSolver *s)
             if (k < c->size) {                 /* move the watch to c->lits[k] */
                 c->lits[1] = c->lits[k];
                 c->lits[k] = l1;
-                sat_vec_push(&s->watches[c->lits[1] ^ 1], ci);
+                sat_vec_push(&s->watches[c->lits[1] ^ 1], ci, l0);
                 continue;
             }
             /* every other literal is false: unit or conflict */
-            ws->v[j++] = ci;
+            w.blk = l0;
+            ws->v[j++] = w;
             if (sat_lit_value(s, l0) == 0) {
                 confl = ci;
                 while (i < ws->n) ws->v[j++] = ws->v[i++];
@@ -468,6 +484,10 @@ static int sat_analyze(SatSolver *s, int confl, int *out, int *out_size)
 
 /* Drop learnt clauses that are not doing structural work: keep everything with
    LBD <= 4, everything binary, and anything currently used as a reason.  The
+   database is kept at `db_cap` clauses and that cap grows by an eighth per
+   reduction: a fixed cap starves long searches (Glucose/CaDiCaL both let the
+   learnt DB grow with the conflict count), while no cap at all grows
+   propagation cost without bound.  The
    candidates are sorted once (higher LBD first, then lower activity) instead of
    rescanning for a maximum per deletion -- the quadratic form cost more than
    the search on pigeonhole instances (php8_7: 6307 conflicts, 44 us/node). */
@@ -495,7 +515,7 @@ static int sat_clause_locked(const SatSolver *s, int ci)
 
 static void sat_reduce_db(SatSolver *s)
 {
-    if (s->nlearnts < 2000) return;
+    if (s->nlearnts < s->db_cap) return;
     SatCand *cand = (SatCand *)psolve_malloc((size_t)s->nlearnts * sizeof(SatCand));
     int ncand = 0;
     for (int i = 0; i < s->nlearnts; i++) {
@@ -508,7 +528,7 @@ static void sat_reduce_db(SatSolver *s)
         cand[ncand].act = c->act;
         ncand++;
     }
-    int limit = s->nlearnts / 3;
+    int limit = ncand / 2;              /* half of the deletable clauses */
     if (limit > ncand) limit = ncand;
     int dropped = 0;
     if (limit > 0) {
@@ -521,10 +541,35 @@ static void sat_reduce_db(SatSolver *s)
     }
     psolve_free(cand);
     if (!dropped) return;
+    /* Compact the clause array itself, not just learnts[]: leaving the dead
+       slots in place made every later sat_rebuild_watches() walk the whole
+       ever-growing array, so the reduction cost grew with the total number of
+       conflicts ever seen and throughput decayed (php10_9: 67k -> 39k
+       conflicts/s after 2.5M clauses, most of them tombstones).  Live clauses
+       move down, the deleted ones release their literal arrays, and every
+       clause index the search still holds (learnts[] and the trail's reasons)
+       is remapped in place. */
+    int *map = (int *)psolve_malloc((size_t)s->ncs * sizeof(int));
     int j = 0;
+    for (int i = 0; i < s->ncs; i++) {
+        if (s->cs[i].deleted) {
+            psolve_free(s->cs[i].lits);
+            s->cs[i].lits = NULL;
+            map[i] = -1;
+        } else {
+            map[i] = j;
+            if (j != i) s->cs[j] = s->cs[i];
+            j++;
+        }
+    }
+    s->ncs = j;
+    for (int v = 0; v < s->nvars; v++)
+        if (s->reason[v] >= 0) s->reason[v] = map[s->reason[v]];
+    int k = 0;
     for (int i = 0; i < s->nlearnts; i++)
-        if (!s->cs[s->learnts[i]].deleted) s->learnts[j++] = s->learnts[i];
-    s->nlearnts = j;
+        if (map[s->learnts[i]] >= 0) s->learnts[k++] = map[s->learnts[i]];
+    s->nlearnts = k;
+    psolve_free(map);
     sat_rebuild_watches(s);
     s->reductions++;
 }
@@ -573,6 +618,7 @@ SatSolver *sat_new(int nvars)
     s->var_decay = 0.95;
     s->cla_inc = 1.0;
     s->cla_decay = 0.999;
+    s->db_cap = 3000;
     s->ok = 1;
     for (int v = 0; v < nvars; v++) sat_heap_insert(s, v);
     return s;
@@ -700,8 +746,11 @@ int sat_solve(SatSolver *s)
                 restart_idx++;
                 s->restarts++;
                 sat_cancel_until(s, 0);
-            } else if (s->nlearnts > 2000 && (s->conflicts & 1023) == 0) {
+            }
+            if (s->nlearnts >= s->db_cap) {
                 sat_reduce_db(s);
+                s->db_cap += s->db_cap / 8;
+                if (s->db_cap > 200000) s->db_cap = 200000;
             }
             continue;
         }

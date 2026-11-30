@@ -902,8 +902,9 @@ the previous behaviour (CP engine, then LP-based MIP).
 
 Measured against CaDiCaL 1.5.3 on the standard families, the gap on clause
 search went from 10³-10⁴x to a small constant factor: random 3-SAT 0.7x-8x
-(r3_200_unsat: >600 s before, 151 ms now, i.e. 0.8x), pigeonhole 1.3x-3.5x up
-to n = 9, still >60x at n = 10 (no inprocessing yet).  `./sat-selftest` (core
+(r3_200_unsat: >600 s before, 151 ms now, i.e. 0.8x), pigeonhole 1.4x-3.8x at
+every size up to n = 10 (12.8 s vs CaDiCaL's 4.4 s), with no timeouts and no
+UNKNOWNs left in the suite.  `./sat-selftest` (core
 vs exhaustive truth tables, pigeonhole by counting, permutation check on
 satisfiable pigeonhole) and `tools/fzn_sat_verify.py` (routing, witnesses,
 `-a` enumeration equality) are hard gates in `test.sh`;

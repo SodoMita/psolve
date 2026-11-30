@@ -20,7 +20,8 @@ Three lanes can answer a clause model, in this order:
    activity with phase saving, 1-UIP learning with local clause minimisation,
    Glucose-style LBD restarts with a Luby fallback, and LBD-based learnt-clause
    reduction (watch lists are rebuilt after a reduction, so no stale clause
-   index can outlive a deletion).  A returned model is re-checked against the
+   index can outlive a deletion), with a per-watcher blocker literal so a
+   satisfied clause costs one array read instead of a cache miss.  A returned model is re-checked against the
    clause set inside the bridge before it is printed; a mismatch declines to
    the other lanes rather than printing an unverified witness.
 2. **The finite-domain CP engine** (`src/fz_cp.inc`, `CPK_CLAUSE`) — everything
@@ -40,7 +41,9 @@ Mechanism checklist after this change:
 | trail + non-chronological backjumping | **present** (CDCL lane) |
 | 1-UIP learning + minimisation | **present** (CDCL lane) |
 | VSIDS/EVSIDS + phase saving | **present** (CDCL lane) |
-| restarts, LBD clause-DB reduction | **present** (CDCL lane) |
+| restarts, LBD clause-DB reduction | **present** (CDCL lane); the DB is capped at `db_cap` learnt clauses and the cap grows 12% per reduction, and a reduction compacts the clause arena instead of leaving tombstones |
+| blocker literals in the watch lists | **present** (CDCL lane) |
+| clause literals in a single arena (locality), vivification | **absent** |
 | preprocessing / inprocessing (BVE, subsumption, vivification, ELS) | **absent** |
 | assumptions / incremental SAT under a shared DB | **absent** |
 | DRAT/LRAT proof output | **absent** (LP/MIP still has Farkas certificates) |
@@ -60,13 +63,13 @@ small instances.
 | php5_4 UNSAT | 9.6 ms / 103 nd | 1.5 ms / 45 nd | 0.21 ms | 7.3x (1.8x) |
 | php6_5 UNSAT | 8.4 ms / 749 nd | 1.9 ms / 173 nd | 0.55 ms | 3.5x (1.4x) |
 | php7_6 UNSAT | 42 ms / 6 491 nd | 6.8 ms / 1 068 nd | 4.4 ms | **1.5x** |
-| php8_7 UNSAT | 331 ms / 65 561 nd | 118 ms / 7 491 nd | 44 ms | **2.7x** |
-| php9_8 UNSAT | 5.4 s / 756 687 nd | 1.08 s / 75 346 nd | 0.31 s | **3.5x** |
-| php10_9 UNSAT | >60 s (killed) | >320 s (killed) | 5.0 s | **>60x** |
+| php8_7 UNSAT | 331 ms / 65 561 nd | 138 ms / 9 298 nd | 40 ms | **3.4x** |
+| php9_8 UNSAT | 5.4 s / 756 687 nd | 1.31 s / 58 554 nd | 0.34 s | **3.8x** |
+| php10_9 UNSAT | >60 s (killed) | **12.8 s** / 184 306 nd | 4.4 s | **2.9x** |
 | r3_100_sat | 3.6 s / 123 699 nd | 8.9 ms / 928 nd | 1.9 ms | 4.7x |
 | r3_100_unsat | 1.6 s / 51 115 nd | 5.4 ms / 560 nd | 3.0 ms | **1.8x** |
 | r3_125_sat | 26.4 s / 809 840 nd | 10.3 ms / 1 035 nd | 1.3 ms | 8.1x |
-| r3_150_unsat | >60 s (killed) | 54.8 ms / 5 258 nd | 74 ms | **0.7x** |
+| r3_150_unsat | >60 s (killed) | 65.9 ms / 5 958 nd | 69 ms | **0.9x** |
 | r3_200_unsat | >600 s (killed) | 151 ms / 11 777 nd | 188 ms | **0.8x** |
 | color30 SAT | 4.7 ms / 5 nd | 3.3 ms / 3 nd | 0.27 ms | 12x (8.1x) |
 | color45 SAT | 17 ms / 8 nd | 4.2 ms / 4 nd | 0.46 ms | 9.0x (6.6x) |
@@ -79,10 +82,24 @@ What the numbers say:
   constant factor of CaDiCaL, and *faster* than CaDiCaL on the two hardest
   random instances (r3_150_unsat 0.7x, r3_200_unsat 0.8x — the instance that
   previously needed more than 600 s).
-* Pigeonhole up to n = 9 is now 1.3x–3.5x.  At n = 10 it still explodes
-  (>320 s vs 5 s): PHP needs inprocessing (vivification, subsumption, BVE) and
-  a stronger reduction policy before the exponential part is comparable — the
-  learned-clause machinery alone does not get there.
+* Pigeonhole is now 1.4x–3.8x at every size tested, including n = 10 (12.8 s
+  vs 4.4 s), and the suite has **no timeouts and no UNKNOWNs** at a 120 s cap.
+  Getting there needed a correctness/perf fix in the reduction, not a new
+  algorithm: deleted learnt clauses were marked dead but their slots were
+  never reclaimed, so the clause array grew without bound (2.5M slots, most of
+  them tombstones, after 50 s on php10_9) and every watch-list rebuild walked
+  all of them — throughput decayed from 67k to 39k conflicts/s and the
+  instance never finished.  Compaction plus a growing `db_cap` (3000 learned
+  clauses, +12% per reduction) and a half-of-candidates deletion ratio took it
+  to 12.8 s.  A per-watcher blocker literal was added at the same time; it is
+  structurally cheaper (a satisfied clause costs one array read) but measured
+  neutral on this suite, so it is not counted as a win.
+* What still separates the two solvers is **cost per conflict**, not decisions:
+  on php9_8 fznsolve needs 58.5k conflicts where CaDiCaL needs 43.5k, but pays
+  ~22 us per conflict against ~8 us.  Propagation is 97% of the runtime and
+  scales with the size and length of the learnt DB, so the next levers are
+  clause storage locality (one literal arena instead of one allocation per
+  clause) and vivification, not more search heuristics.
 * The remaining "before" pathologies are untouched by design: the default
   2·10⁵-node MIP cap still turns hard *non-CNF* models into `UNKNOWN`, and a
   single float variable still pushes a clause model out of both fast lanes.
