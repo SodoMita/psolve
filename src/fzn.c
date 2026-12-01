@@ -3223,7 +3223,8 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
        strcmp(p,"int_lin_ge")==0||strcmp(p,"int_lin_gt")==0||
        strcmp(p,"bool_lin_eq")==0||strcmp(p,"bool_lin_le")==0||strcmp(p,"bool_lin_lt")==0||
        strcmp(p,"bool_lin_ge")==0||strcmp(p,"bool_lin_gt")==0||
-       strcmp(p,"float_lin_eq")==0||strcmp(p,"float_lin_le")==0||strcmp(p,"float_lin_ge")==0){
+       strcmp(p,"float_lin_eq")==0||strcmp(p,"float_lin_le")==0||strcmp(p,"float_lin_ge")==0||
+       strcmp(p,"float_lin_lt")==0||strcmp(p,"float_lin_gt")==0||strcmp(p,"float_lin_ne")==0){
         if(c->nargs<3)return -1;
         Lin*arr;int narr;
         if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
@@ -3243,8 +3244,21 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         /* Continuous strict linear float relations are open half-spaces
            and must not be silently relaxed to non-strict LP rows. */
         if(strcmp(p,"float_lin_lt")==0||strcmp(p,"float_lin_gt")==0){
+            if(lin.n==0){
+                /* all-constant: decidable exactly, no open half-space involved */
+                int sat=(strcmp(p,"float_lin_lt")==0)?(lin.constant<0.0):(lin.constant>0.0);
+                if(!sat){Lin bad;memset(&bad,0,sizeof(bad));b_put(b,'=',1.0,&bad);lin_free(&bad);}   /* 0 = 1 */
+                lin_free(&lin);lin_free(&d);free_lins(arr,narr);free_lins(parr,nparr);
+                return 0;
+            }
             lin_free(&lin);lin_free(&d);free_lins(arr,narr);free_lins(parr,nparr);
             return 1;
+        }
+        if(strcmp(p,"float_lin_ne")==0){
+            if(lin.n!=0){lin_free(&lin);lin_free(&d);free_lins(arr,narr);free_lins(parr,nparr);return 1;}
+            if(lin.constant==0.0){Lin bad;memset(&bad,0,sizeof(bad));b_put(b,'=',1.0,&bad);lin_free(&bad);}   /* 0 = 1 */
+            lin_free(&lin);lin_free(&d);free_lins(arr,narr);free_lins(parr,nparr);
+            return 0;
         }
         if(strcmp(p,"int_lin_le")==0||strcmp(p,"bool_lin_le")==0||strcmp(p,"float_lin_le")==0) rel='<';
         else if(strcmp(p,"int_lin_lt")==0||strcmp(p,"bool_lin_lt")==0){rel='<';rhs=-1.0;}
@@ -3266,6 +3280,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         return 0;
     }
     if(strcmp(p,"int_eq")==0||strcmp(p,"bool_eq")==0||strcmp(p,"float_eq")==0||
+       strcmp(p,"float_ne")==0||
        strcmp(p,"int_ne")==0||strcmp(p,"bool_ne")==0||
        strcmp(p,"int_le")==0||strcmp(p,"bool_le")==0||strcmp(p,"float_le")==0||
        strcmp(p,"int_lt")==0||strcmp(p,"float_lt")==0||strcmp(p,"bool_lt")==0||
@@ -3289,8 +3304,27 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
            and mark the model UNHANDLED so the bridge reports UNKNOWN
            rather than a fake optimum. */
         if(is_float && (strcmp(p,"float_lt")==0||strcmp(p,"float_gt")==0)){
+            /* With a variable on either side this is an open half-space an LP
+               cannot hold without inventing an epsilon, so it declines.  With
+               constants on both sides there is no row to write: the comparison
+               is a number, exact on the doubles the model states, and declining
+               it left a decidable model UNKNOWN. */
+            if(dd.n==0){
+                int sat=(strcmp(p,"float_lt")==0)?(dd.constant<0.0):(dd.constant>0.0);
+                if(!sat){Lin bad;memset(&bad,0,sizeof(bad));b_put(b,'=',1.0,&bad);lin_free(&bad);}   /* 0 = 1 */
+                lin_free(&l1);lin_free(&l2);lin_free(&dd);
+                return 0;
+            }
             lin_free(&l1);lin_free(&l2);lin_free(&dd);
             return 1;
+        }
+        /* float_ne: with variables it is a disjunction (no exact linear form);
+           with constants it is decided exactly like the other relations. */
+        if(strcmp(p,"float_ne")==0){
+            if(dd.n!=0){lin_free(&l1);lin_free(&l2);lin_free(&dd);return 1;}
+            if(dd.constant==0.0){Lin bad;memset(&bad,0,sizeof(bad));b_put(b,'=',1.0,&bad);lin_free(&bad);}   /* 0 = 1 */
+            lin_free(&l1);lin_free(&l2);lin_free(&dd);
+            return 0;
         }
         /* Integer/bool strict relations use the adjacent lattice value
            (e.g. x < y  ⇒  x ≤ y − 1), which is exact on the integer
@@ -3819,6 +3853,80 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         Lin dd;memset(&dd,0,sizeof(dd));lin_into(&dd,&l2,1.0);lin_into(&dd,&l1,-1.0);b_put(b,'=',0.0,&dd);
         lin_free(&l1);lin_free(&l2);lin_free(&dd);return 0;
     }
+    /* Reified float comparisons with constant value arguments:
+       float_{eq,ne,le,lt,ge,gt}_reif(a, c, b) and the float_lin_*_reif forms.
+       Once a and c are numbers the relation has a truth value, so b is pinned
+       exactly (b = 1 or b = 0) -- no open half-space, no epsilon.  With a
+       variable argument these still decline: reifying `x < c` on floats needs
+       an epsilon this project does not invent. */
+    if(strncmp(p,"float_",6)==0&&strstr(p,"_reif")!=NULL){
+        int linear=(strncmp(p,"float_lin_",10)==0);
+        size_t blen=strlen(p)-(linear?10:6)-5;          /* name without _reif */
+        char op[8];int badname=0;
+        if(blen>=sizeof op)badname=1;
+        else {memcpy(op,p+(linear?10:6),blen);op[blen]='\0';}
+        if(!badname&&(strcmp(op,"eq")==0||strcmp(op,"ne")==0||strcmp(op,"le")==0||
+                      strcmp(op,"lt")==0||strcmp(op,"ge")==0||strcmp(op,"gt")==0)){
+            if(c->nargs<(linear?4:3))return -1;
+            Lin bb;memset(&bb,0,sizeof(bb));
+            double v=0.0; int have=0;
+            if(linear){
+                Lin*ca;int nca;Lin*va;int nva;Lin rhs;
+                if(parse_array(m,c->args[0],&ca,&nca)!=0)return -1;
+                if(parse_array(m,c->args[1],&va,&nva)!=0){free_lins(ca,nca);return -1;}
+                if(parse_lin(m,c->args[2],&rhs)!=0){free_lins(ca,nca);free_lins(va,nva);return -1;}
+                if(nca!=nva){lin_free(&rhs);free_lins(ca,nca);free_lins(va,nva);return -1;}
+                if(parse_lin(m,c->args[3],&bb)!=0){lin_free(&rhs);free_lins(ca,nca);free_lins(va,nva);return -1;}
+                have=1;v=-rhs.constant;
+                for(int i=0;i<nca;i++){
+                    if(ca[i].n!=0||va[i].n!=0){have=0;break;}   /* variables: decline */
+                    v+=ca[i].constant*va[i].constant;
+                }
+                lin_free(&rhs);free_lins(ca,nca);free_lins(va,nva);
+            } else {
+                Lin a1,a2;
+                if(parse_lin(m,c->args[0],&a1)!=0)return -1;
+                if(parse_lin(m,c->args[1],&a2)!=0){lin_free(&a1);return -1;}
+                if(parse_lin(m,c->args[2],&bb)!=0){lin_free(&a1);lin_free(&a2);return -1;}
+                if(a1.n==0&&a2.n==0){have=1;v=a1.constant-a2.constant;}
+                lin_free(&a1);lin_free(&a2);
+            }
+            if(!have){lin_free(&bb);return 1;}
+            int t;
+            if(strcmp(op,"eq")==0)t=(v==0.0);
+            else if(strcmp(op,"ne")==0)t=(v!=0.0);
+            else if(strcmp(op,"le")==0)t=(v<=0.0);
+            else if(strcmp(op,"lt")==0)t=(v<0.0);
+            else if(strcmp(op,"ge")==0)t=(v>=0.0);
+            else t=(v>0.0);
+            Lin pin;memset(&pin,0,sizeof(pin));
+            lin_into(&pin,&bb,1.0);
+            pin.constant-=(t?1.0:0.0);
+            b_put(b,'=',0.0,&pin);lin_free(&pin);lin_free(&bb);
+            return 0;
+        }
+    }
+
+    /* floor(x, i) / ceil(x, i) with a *constant* x: i is a number, so the
+       relation is the exact row i = floor(x) (or ceil(x)).  With a variable x
+       this stays UNKNOWN: a per-value disjunction would only move the
+       epsilon. */
+    if(strcmp(p,"floor")==0||strcmp(p,"ceil")==0){
+        if(c->nargs<2)return -1;
+        Lin lx,li;
+        if(parse_lin(m,c->args[0],&lx)!=0)return -1;
+        if(parse_lin(m,c->args[1],&li)!=0){lin_free(&lx);return -1;}
+        if(lx.n!=0||!isfinite(lx.constant)){lin_free(&lx);lin_free(&li);return 1;}
+        double iv=(strcmp(p,"floor")==0)?floor(lx.constant):ceil(lx.constant);
+        if(!isfinite(iv)||fabs(iv)>0x1p53){lin_free(&lx);lin_free(&li);return 1;}  /* TOLSHEET TOL-FZN-POWCAP */
+        Lin eq;memset(&eq,0,sizeof(eq));
+        lin_into(&eq,&li,1.0);
+        eq.constant-=iv;
+        b_put(b,'=',0.0,&eq);lin_free(&eq);
+        lin_free(&lx);lin_free(&li);
+        return 0;
+    }
+
     /* set_in(x, {set of ints}) and reified set_in_reif(x, S, r): x in set. */
     if(strcmp(p,"set_in")==0||strcmp(p,"int_in")==0||strcmp(p,"fzn_set_in")==0||strcmp(p,"fzn_int_in")==0||
        strcmp(p,"set_in_reif")==0||strcmp(p,"int_in_reif")==0||strcmp(p,"fzn_set_in_reif")==0||strcmp(p,"fzn_int_in_reif")==0){

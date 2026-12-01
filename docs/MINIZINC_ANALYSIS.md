@@ -1569,6 +1569,39 @@ balance with a non-zero constant flow needs a particular draw, which is why the
 three encoders were answered SAT for years without a red gate — while the table
 fails four cases on the pre-change binary.
 
+### 11.19 A float relation with constant arguments is a truth value
+
+The strict/reified float relations decline on purpose: `float_lt(x, 0.5)` is an
+open half-space, and representing `x < c` with a closed LP row needs an
+arbitrary epsilon.  That reasoning says nothing about a relation whose *both*
+sides are numbers, yet the encoders declined those too, taking the whole model
+to UNKNOWN:
+
+```
+constraint float_lt(0.25, 0.5);              before: =====UNKNOWN=====
+                                             after:  ----------
+constraint float_lt(0.5, 0.5);               before: =====UNKNOWN=====
+                                             after:  =====UNSATISFIABLE=====
+constraint float_lt_reif(0.25, 0.5, b);      before: =====UNKNOWN=====
+                                             after:  b = true;
+var 0..2: i; constraint floor(0.75, i);      before: =====UNKNOWN=====
+                                             after:  i = 0;
+```
+
+With constants there is no row to write: the comparison is a number, decided
+exactly on the doubles the model states.  Exact means exact -- `float_ne(0.5,
+0.5000000000000001)` is true, one ulp apart; the 1e-6 feasibility tolerance
+belongs to the LP rows, and there are none here.  The reified forms are the same
+observation once removed: the reified truth value is a number, so `b` is pinned
+(`b = 1` / `b = 0`) and no open half-space appears.  `floor` and `ceil` of a
+constant are the exact integer rows `i = floor(x)` / `i = ceil(x)` (the
+sign convention matters: `floor(-0.25) = -1`, so it is infeasible on `0..2`).
+
+Everything with a variable argument still declines, and that is pinned rather
+than assumed: `float_lt(x, 0.5)`, `float_ne(x, 0.5)`, `floor(x, i)`,
+`float_eq_reif(x, 0.5, b)` and `float_lin_lt([1.0], [x], 0.5)` all answer
+UNKNOWN naming the predicate.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

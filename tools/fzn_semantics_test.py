@@ -516,6 +516,67 @@ def test_constant_arguments() -> None:
     require("2,1,4,3" in vals, f"two disjoint 2-cycles missing from -a: {sorted(vals)}")
 
 
+def test_constant_float_relations_are_decided() -> None:
+    """A float relation whose arguments are constants is a truth value.
+
+    `float_lt` / `float_gt` / `float_ne`, the `float_lin_*` forms and `floor` /
+    `ceil` used to take the whole model to UNKNOWN when every argument was a
+    constant: the encoders decline those names because a *variable* argument is
+    an open half-space (or a per-value disjunction) that needs an epsilon.  A
+    constant argument needs no row at all, so the comparison is decided exactly
+    on the doubles the model states -- `float_lt(0.25, 0.5)` and
+    `floor(0.75, i)` are not open questions.  Reified forms pin b the same way;
+    a variable argument still declines.
+    """
+    cases = [
+        ("float_lt(0.25, 0.5)", True),
+        ("float_lt(0.5, 0.5)", False),
+        ("float_gt(0.75, 0.5)", True),
+        ("float_gt(0.25, 0.5)", False),
+        ("float_ne(0.25, 0.5)", True),
+        ("float_ne(0.5, 0.5)", False),
+        # one ulp apart is still strictly different: exact, not tolerant
+        ("float_ne(0.5, 0.5000000000000001)", True),
+        ("float_lin_lt([1.0], [0.25], 0.5)", True),
+        ("float_lin_lt([1.0], [0.75], 0.5)", False),
+        ("float_lin_ne([1.0], [0.5], 0.5)", False),
+    ]
+    for call, truth in cases:
+        out = run_model("var 0.0..1.0: x :: output_var;\n"
+                        f"constraint {call};\nsolve satisfy;\n")
+        require(("=====UNSATISFIABLE=====" in out) == (not truth)
+                and "=====UNKNOWN=====" not in out,
+                f"{call} should be {'SAT' if truth else 'UNSAT'}, not declined:"
+                f"\n{out}")
+        # the reified form must pin b in both directions
+        base = call.split("(")[0]
+        inner = call[len(base) + 1:-1]
+        out = run_model("var bool: b :: output_var;\n"
+                        f"constraint {base}_reif({inner}, b);\n"
+                        "constraint b = false;\nsolve satisfy;\n")
+        require(("=====UNSATISFIABLE=====" in out) == truth
+                and "=====UNKNOWN=====" not in out,
+                f"{base}_reif(..., b) with b = false should be "
+                f"{'UNSAT' if truth else 'SAT'}, not declined:\n{out}")
+    # floor/ceil of a constant pin the integer argument
+    for call, want in (("floor(0.75, i)", "i = 0;"), ("ceil(0.25, i)", "i = 1;"),
+                       ("floor(-0.25, i)", None)):
+        out = run_model("var 0..2: i :: output_var;\n"
+                        f"constraint {call};\nsolve satisfy;\n")
+        if want is None:      # floor(-0.25) = -1, outside 0..2
+            require("=====UNSATISFIABLE=====" in out, f"{call}: {out}")
+        else:
+            require(want in out and "UNSATISFIABLE" not in out, f"{call}: {out}")
+    # a variable argument still declines: no epsilon is invented
+    for call in ("float_lt(x, 0.5)", "float_gt(x, 0.5)", "float_ne(x, 0.5)",
+                 "floor(x, i)", "ceil(x, i)", "float_lin_lt([1.0], [x], 0.5)"):
+        rc, out, err = run_model_full("var 0.0..1.0: x :: output_var;\n"
+                                      "var 0..2: i :: output_var;\n"
+                                      f"constraint {call};\nsolve satisfy;\n")
+        require("=====UNKNOWN=====" in out and call.split("(")[0] in err,
+                f"{call} with a variable argument must decline: {out} {err!r}")
+
+
 def test_constant_arguments_are_decided() -> None:
     """A predicate whose arguments are constants must be decided, not dropped.
 
@@ -2271,6 +2332,7 @@ def main() -> int:
         test_set_membership_constants()
         test_constant_arguments()
         test_constant_arguments_are_decided()
+        test_constant_float_relations_are_decided()
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
         test_set_array_elements()
