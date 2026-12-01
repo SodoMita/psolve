@@ -57,7 +57,7 @@ static int lex(const char*src, Token**out,int*n)
            containing `int_eq(2*x, 4)` exited 1 with no verdict and no message.
            They are symbols now, so the expression parser decides what is linear
            (a constant times a form) and what is not (analysed there). */
-        const char*two[]={"::","->","<-","..","{","}","[","]","(",")",",",";",":",".","=","+","-","*","/",0};
+        const char*two[]={"::","->","<-","..","==","<=",">=","!=","<",">","{","}","[","]","(",")",",",";",":",".","=","+","-","*","/",0};
         int matched=0;
         for(int k=0;two[k];k++){ size_t Lk=strlen(two[k]);
             if(i+Lk<=L&&strncmp(src+i,two[k],Lk)==0){
@@ -825,7 +825,28 @@ int fz_read(const char*path,FZModel*m)
             const char*kw=tk->text;
             if(is_kw(kw,"predicate")){ while(ti<nt&&!(toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0))ti++; if(ti<nt)ti++; continue; }
             if(is_kw(kw,"constraint")){
-                ti++; if(ti<nt&&toks[ti].kind==TK_IDENT){
+                ti++;
+                /* A constraint item is a boolean expression, not necessarily a
+                   predicate call: `constraint x = 4;`, `constraint 2 * x = 8;`
+                   and `constraint b;` are all valid FlatZinc, and MiniZinc
+                   itself emits the last two shapes for some reified forms.
+                   This branch used to require an IDENT right after `constraint`
+                   and to treat everything else as a predicate name, so
+                   `constraint x = 4;` became a call to a predicate named `x`
+                   (UNKNOWN with no reason), and an item that started with a
+                   number -- `2 * x = 8` -- was skipped by the fall-through at
+                   the end of the block and *silently dropped*: the model that
+                   got answered was the model minus that constraint (`x = 1`
+                   for `2 * x = 8`).  A relation item is now rewritten into the
+                   predicate form the rest of the reader already understands,
+                   and anything still not representable marks the model
+                   (FZModel.bad_constr) so the CLI declines instead of
+                   answering a different question. */
+                int to_s=ti;
+                int is_pred_call = (ti+1<nt && toks[ti].kind==TK_IDENT &&
+                                    toks[ti+1].kind==TK_SYM &&
+                                    strcmp(toks[ti+1].text,"(")==0);
+                if(is_pred_call){
                     FZConstr*c=(FZConstr*)psolve_calloc(1,sizeof(FZConstr)); c->pred=psolve_strdup(toks[ti].text);ti++;
                     if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"(")==0)ti++;
                     int na=0,cap=8;c->args=(char**)psolve_malloc((size_t)cap*sizeof(char*));
@@ -852,7 +873,98 @@ int fz_read(const char*path,FZModel*m)
                     }
                     if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0)ti++;
                     c->nargs=na;c->next=m->constr;m->constr=c;m->nconstr++;
+                    continue;
                 }
+                /* Not a predicate call: read the whole item, then rewrite it
+                   into the predicate form the rest of the reader understands. */
+                int j=ti,depth=0;
+                size_t item_s=(ti<nt)?toks[ti].start:0, item_e=item_s;
+                for(;j<nt;j++){
+                    if(toks[j].kind==TK_SYM){
+                        const char*tx=toks[j].text;
+                        if(strcmp(tx,"(")==0||strcmp(tx,"[")==0||strcmp(tx,"{")==0)depth++;
+                        else if(strcmp(tx,")")==0||strcmp(tx,"]")==0||strcmp(tx,"}")==0){ if(depth>0)depth--; }
+                        else if(depth==0&&strcmp(tx,";")==0)break;
+                    }
+                    item_e=toks[j].end;
+                }
+                ti=j; if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0)ti++;
+                char*item=(item_e>item_s)?psolve_strndup(src+item_s,item_e-item_s):psolve_strdup("");
+                /* Strip redundant outer parentheses: `constraint (x = 4);`. */
+                int a=to_s, b=j;   /* token range [a,b) */
+                for(int strip=0;strip<8&&a<b;strip++){
+                    if(toks[a].kind!=TK_SYM||strcmp(toks[a].text,"(")!=0)break;
+                    int dd=0,match=-1;
+                    for(int k=a;k<b;k++){
+                        if(toks[k].kind!=TK_SYM)continue;
+                        if(strcmp(toks[k].text,"(")==0)dd++;
+                        else if(strcmp(toks[k].text,")")==0){ dd--; if(dd==0){match=k;break;} }
+                    }
+                    if(match!=b-1)break;
+                    a++;b--;
+                }
+                /* The relation operator at depth 0, if the item has exactly one. */
+                int rk=-1,nrel=0,formula=0; depth=0;
+                for(int k=a;k<b;k++){
+                    if(toks[k].kind!=TK_SYM)continue;
+                    const char*tx=toks[k].text;
+                    if(strcmp(tx,"(")==0||strcmp(tx,"[")==0||strcmp(tx,"{")==0)depth++;
+                    else if(strcmp(tx,")")==0||strcmp(tx,"]")==0||strcmp(tx,"}")==0){ if(depth>0)depth--; }
+                    else if(depth>0)continue;
+                    else if(strcmp(tx,"=")==0||strcmp(tx,"==")==0||strcmp(tx,"!=")==0||
+                            strcmp(tx,"<")==0||strcmp(tx,"<=")==0||
+                            strcmp(tx,">")==0||strcmp(tx,">=")==0){ nrel++; if(rk<0)rk=k; }
+                    else if(strcmp(tx,"->")==0||strcmp(tx,"<-")==0||strcmp(tx,"::")==0)formula=1;
+                }
+                char*lhs=NULL,*rhs=NULL; const char*op=NULL;
+                if(nrel==1&&rk>=0&&a<=rk&&rk<b){
+                    op=toks[rk].text;
+                    size_t ls=(a<b)?toks[a].start:0, le=toks[rk].start;
+                    size_t rs=toks[rk].end, re=(b>0&&b<=nt)?toks[b-1].end:item_e;
+                    lhs=psolve_strndup(src+ls,le-ls);
+                    rhs=psolve_strndup(src+rs,re-rs);
+                    char*p[2]={lhs,rhs};
+                    for(int q=0;q<2;q++){
+                        char*t=p[q]; while(*t==' '||*t=='\t'||*t=='\n'||*t=='\r')t++;
+                        size_t L=strlen(t);
+                        while(L>0&&(t[L-1]==' '||t[L-1]=='\t'||t[L-1]=='\n'||t[L-1]=='\r'))t[--L]=0;
+                        if(t!=p[q])memmove(p[q],t,L+1);
+                    }
+                }
+                /* A lone boolean variable (`constraint b;`) means b = true. */
+                int bare_bool=0;
+                if(nrel==0&&!formula&&a==b-1&&toks[a].kind==TK_IDENT){
+                    for(int q=0;q<m->ndecl;q++)
+                        if(m->decls[q].name&&strcmp(m->decls[q].name,toks[a].text)==0&&
+                           m->decls[q].kind==FZ_K_BOOL){ bare_bool=1;break; }
+                }
+                if(nrel==1||bare_bool){
+                    int is_bool=bare_bool;
+                    if(nrel==1&&(strcmp(lhs,"true")==0||strcmp(lhs,"false")==0||
+                                 strcmp(rhs,"true")==0||strcmp(rhs,"false")==0))is_bool=1;
+                    const char*pred;
+                    if(bare_bool)pred="bool_eq";
+                    else if(strcmp(op,"=")==0||strcmp(op,"==")==0)pred=is_bool?"bool_eq":"int_eq";
+                    else if(strcmp(op,"!=")==0)pred=is_bool?"bool_ne":"int_ne";
+                    else if(strcmp(op,"<")==0)pred=is_bool?"bool_lt":"int_lt";
+                    else if(strcmp(op,"<=")==0)pred=is_bool?"bool_le":"int_le";
+                    else if(strcmp(op,">")==0)pred=is_bool?"bool_gt":"int_gt";
+                    else pred=is_bool?"bool_ge":"int_ge";
+                    FZConstr*c=(FZConstr*)psolve_calloc(1,sizeof(FZConstr));
+                    c->pred=psolve_strdup(pred);
+                    c->nargs=2;
+                    c->args=(char**)psolve_malloc(2*sizeof(char*));
+                    c->args[0]=(nrel==1)?psolve_strdup(lhs):psolve_strdup(toks[a].text);
+                    c->args[1]=(nrel==1)?psolve_strdup(rhs):psolve_strdup("true");
+                    c->orig=psolve_strdup(item);
+                    c->next=m->constr;m->constr=c;m->nconstr++;
+                } else if(!m->bad_constr){
+                    /* A boolean formula (`not b`, `b1 \/ b2`, an implication): no
+                       rewrite exists here, so the model declines instead of
+                       losing the item. */
+                    m->bad_constr=psolve_strdup(item);
+                }
+                psolve_free(lhs);psolve_free(rhs);psolve_free(item);
                 continue;
             }
             if(is_kw(kw,"solve")){
@@ -7208,6 +7320,15 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     return handled;
 }
 
+/* One-line reason for a decline.  UNKNOWN used to arrive with nothing on
+   stderr in several paths (an unencodable constraint, a set declaration, a
+   lane that returned no verdict), which leaves the reader guessing whether the
+   model or the solver is at fault. */
+static void fz_decline(FZSolution*sol,const char*why){
+    fprintf(stderr,"flatzinc: %s: no verdict\n",why);
+    sol->status=2;
+}
+
 void fz_solve(const FZModel*m,FZSolution*sol)
 {
     if(!sol)return;
@@ -7220,7 +7341,14 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     /* A set-typed declaration was present (see FZModel.has_set_decl): the model
        mentions values this bridge cannot represent, so no verdict beyond
        UNKNOWN is defensible -- in particular no heuristic may fill in for it. */
-    if(m->has_set_decl){sol->status=2;return;}
+    if(m->has_set_decl){fz_decline(sol,"a set-typed declaration is outside this bridge's representation");return;}
+    /* A constraint item with no relation to rewrite (see FZModel.bad_constr):
+       answering would be answering a model that is missing a constraint. */
+    if(m->bad_constr){
+        fprintf(stderr,"flatzinc: constraint item \"%s\" is not a form this reader represents "
+                       "(a bare boolean formula): no verdict\n",m->bad_constr);
+        sol->status=2;return;
+    }
     /* Integer data the reader cannot hold exactly (see FZModel.inexact_int):
        every lane starts from doubles, so the model has already been rounded and
        any verdict would be about a different model than the one on disk. */
@@ -7355,7 +7483,11 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         sum.constant=-1.0; b_put(&b,'=',0.0,&sum);
         lin_free(&eq);lin_free(&sum);psolve_free(bs);
     }
-    for(FZConstr*c=m->constr;c;c=c->next){int r=handle_constraint((FZModel*)m,&b,c);if(r!=0)unhandled=1;}
+    const char*bad_pred=NULL;
+    for(FZConstr*c=m->constr;c;c=c->next){
+        int r=handle_constraint((FZModel*)m,&b,c);
+        if(r!=0){unhandled=1;if(!bad_pred)bad_pred=c->orig?c->orig:c->pred;}
+    }
     /* Phase 2 of `-a` under an objective: enumerate the models whose objective
        equals the proven optimum.  The row is the objective itself, so it needs
        no big-M and no tolerance: z* came from the same rows. */
@@ -7407,7 +7539,15 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         }
     }
 
-    if(unhandled){for(int r=0;r<b.nrows;r++){psolve_free(b.rows[r].idx);psolve_free(b.rows[r].coef);}psolve_free(b.rows);psolve_free(b.lo);psolve_free(b.hi);psolve_free(b.haslo);psolve_free(b.hashi);psolve_free(b.isint);sol->status=2;return;}
+    if(unhandled){
+        for(int r=0;r<b.nrows;r++){psolve_free(b.rows[r].idx);psolve_free(b.rows[r].coef);}
+        psolve_free(b.rows);psolve_free(b.lo);psolve_free(b.hi);psolve_free(b.haslo);psolve_free(b.hashi);psolve_free(b.isint);
+        char why[320];
+        if(bad_pred)snprintf(why,sizeof why,"constraint \"%s\" cannot be encoded exactly by any lane",bad_pred);
+        else snprintf(why,sizeof why,"a continuous output variable cannot be enumerated by -a");
+        fz_decline(sol,why);
+        return;
+    }
 
     int ntot=b.nvars;
     LP lp;memset(&lp,0,sizeof(lp));
@@ -7474,7 +7614,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         else if(mr.status==0){memcpy(sol->x,mr.x,(size_t)ntot*sizeof(double));sol->obj=mr.obj+m->objective.constant;sol->iters=mr.lp_iters;sol->status=0;}
         else if(mr.status==1)sol->status=1;
         else if(mr.status==3||mr.status==4||mr.status==5||mr.status==6)sol->status=4;
-        else sol->status=2;
+        else fz_decline(sol,"the mixed-integer lane returned no verdict");
         mip_result_free(&mr);
     } else {
         /* Roadmap 7.5 scope pin: RAW data path (pre-7.5 numerics).  This
@@ -7512,7 +7652,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
             }
             psolve_free(fy);psolve_free(fyc);psolve_free(fzl);psolve_free(fzh);
         }
-        if(shaky_unsat)sol->status=2;
+        if(shaky_unsat)fz_decline(sol,"infeasibility could not be certified at this scaling");
         else if(rr==0){
             double*xo=(double*)psolve_malloc((size_t)(ntot?ntot:1)*sizeof(double));
             double obj;solver_optimum(s,xo,&obj);
@@ -7530,7 +7670,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
             psolve_free(xo);
         }
         else if(rr==1)sol->status=1;
-        else sol->status=2;
+        else fz_decline(sol,"the simplex lane returned no verdict");
         solver_destroy(s);
     }
     if(sol->status==0 && m->solve_kind!=0 &&
@@ -7538,7 +7678,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         /* The finite bridge box made an actually unbounded (or otherwise
            unproven) FlatZinc objective look optimal.  Preserve the invariant
            that fznsolve never prints a fabricated optimum. */
-        sol->status=2;
+        fz_decline(sol,"the objective is not bounded inside the bridge box, so no optimum was proved");
     }
     if(sol->status==1){
         /* UNSATISFIABLE is only certified *inside* the bridge's finite box:
@@ -7547,7 +7687,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
            outside that box.  Downgrade to UNKNOWN rather than print a false
            UNSAT — bounded models keep their exact verdict. */
         for(int v=0;v<nv;v++){
-            if(!b.haslo[v]||!b.hashi[v]){ sol->status=2; break; }
+            if(!b.haslo[v]||!b.hashi[v]){ fz_decline(sol,"an unbounded variable makes UNSATISFIABLE uncertifiable"); break; }
         }
     }
     fz_solve_ctx_free(&ctx);
@@ -7587,9 +7727,10 @@ void fz_model_free(FZModel*m){
     if(!m)return;
     for(int i=0;i<m->ndecl;i++){FZDecl*d=&m->decls[i];psolve_free(d->name);psolve_free(d->alias_idx);psolve_free(d->alias_const);psolve_free(d->par);psolve_free(d->par_int);psolve_free(d->lo);psolve_free(d->hi);psolve_free(d->setvals);}
     psolve_free(m->decls);
-    FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c);c=nx;}
+    FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c->orig);psolve_free(c);c=nx;}
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
     psolve_free(m->search_ann);m->search_ann=NULL;
+    psolve_free(m->bad_constr);m->bad_constr=NULL;
     psolve_free(m->search.prio);m->search.prio=NULL;m->search.nprio=0;
     psolve_free(m->objective_bad);m->objective_bad=NULL;
     memset(m,0,sizeof(*m));

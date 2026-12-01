@@ -1384,6 +1384,93 @@ def test_unreadable_model_is_not_silent() -> None:
             f"the reader did not name the offending character:\n{result.stderr!r}")
 
 
+def run_model_full(source: str, *options: str):
+    """(returncode, stdout, stderr) -- for the decline cases run_model() hides."""
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write(source)
+        path = pathlib.Path(f.name)
+    try:
+        result = subprocess.run(
+            [str(SOLVER), *options, str(path)], text=True, capture_output=True, timeout=10
+        )
+        return result.returncode, result.stdout, result.stderr
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_bare_relation_constraint_items() -> None:
+    """`constraint x = 4;` says x = 4, not "call a predicate named x".
+
+    The reader required an IDENT right after `constraint` and used it as the
+    predicate name, so `constraint x = 4;` became a call to a predicate named
+    `x` (UNKNOWN, and with nothing on stderr), while an item that started with
+    anything else -- `constraint 2 * x = 8;`, which MiniZinc writes for a
+    multiple of a variable -- fell off the end of the branch and was *silently
+    dropped*.  That model was then answered as if unconstrained:
+
+        var 1..5: x :: output_var; constraint 2 * x = 8; solve satisfy;
+        before: x = 1;          (the constraint is simply gone)
+        after:  x = 4;
+
+    A relation item is now rewritten into the predicate form the rest of the
+    reader understands, and a boolean formula the reader cannot represent
+    declines with the item quoted instead of losing it.
+    """
+    require("x = 4;" in run_model("var 1..5: x :: output_var;\nconstraint x = 4;\nsolve satisfy;\n"),
+            "`constraint x = 4;` was not read as an equality")
+    # The unsound one: a dropped constraint used to print x = 1.
+    out = run_model("var 1..5: x :: output_var;\nconstraint 2 * x = 8;\nsolve satisfy;\n")
+    require("x = 4;" in out, f"`constraint 2 * x = 8;` was dropped: {out}")
+    out = run_model("var 1..5: x :: output_var;\nconstraint x = 2 + 2;\nsolve satisfy;\n")
+    require("x = 4;" in out, f"arithmetic rhs lost: {out}")
+    out = run_model("var 1..5: x :: output_var;\nconstraint (x = 4);\nsolve satisfy;\n")
+    require("x = 4;" in out, f"parenthesised relation lost: {out}")
+    out = run_model("var 1.0..5.0: x :: output_var;\nconstraint x = 2.5;\nsolve satisfy;\n")
+    require("x = 2.5;" in out, f"float relation lost: {out}")
+    out = run_model("array [1..2] of var 1..5: a :: output_array([1..2]);\n"
+                    "constraint a[1] = 4;\nconstraint a[2] = 2;\nsolve satisfy;\n")
+    require("[4, 2]" in out, f"subscripted relation lost: {out}")
+    require("b = true;" in run_model("var bool: b :: output_var;\nconstraint b = true;\nsolve satisfy;\n"),
+            "`constraint b = true;` was not read")
+    require("b = true;" in run_model("var bool: b :: output_var;\nconstraint b;\nsolve satisfy;\n"),
+            "a bare boolean variable is not `b = true`")
+    # Every relation operator, not just `=`: `<`/`>` used to be a lexer error.
+    for source, expect in (
+        ("var 1..5: x :: output_var;\nconstraint x < 4;\nsolve satisfy;\n", "x = 1;"),
+        ("var 4..5: x :: output_var;\nconstraint x <= 4;\nsolve satisfy;\n", "x = 4;"),
+        ("var 1..5: x :: output_var;\nconstraint x > 3;\nsolve satisfy;\n", "x = 4;"),
+        ("var 1..5: x :: output_var;\nconstraint x >= 3;\nsolve satisfy;\n", "x = 3;"),
+        ("var 1..5: x :: output_var;\nconstraint x == 4;\nsolve satisfy;\n", "x = 4;"),
+        ("var 3..3: x :: output_var;\nconstraint x != 3;\nsolve satisfy;\n",
+         "=====UNSATISFIABLE====="),
+        ("var bool: b :: output_var;\nconstraint b < true;\nsolve satisfy;\n", "b = false;"),
+    ):
+        out = run_model(source)
+        require(expect in out, f"{source!r} gave {out!r}, wanted {expect!r}")
+    out = run_model("array [1..3] of var 1..5: a :: output_array([1..3]);\n"
+                    "constraint a[1] < a[2];\nconstraint a[2] < a[3];\nsolve satisfy;\n")
+    require("[1, 2, 3]" in out, f"a chain of relations lost: {out}")
+    # Both relations of a two-variable model, enumerated: the set must be complete.
+    out = run_model("array [1..2] of var 1..2: a :: output_array([1..2]);\n"
+                    "constraint a[1] = a[2];\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 2, f"relation enumeration: {out}")
+    require("==========" in out, f"relation enumeration is marked incomplete: {out}")
+    # No representable form: decline with the item quoted, print no model.
+    rc, out, err = run_model_full("var bool: b :: output_var;\nconstraint not b;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"`not b` was answered: {out}")
+    require("b = " not in out, f"`not b` printed a model: {out}")
+    require("not a form this reader represents" in err and '"not b"' in err,
+            f"the unrepresentable item was not named: {err!r}")
+    rc, out, err = run_model_full("var bool: b :: output_var;\nconstraint b -> b;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"an implication was answered: {out}")
+    require('"b -> b"' in err, f"the implication was not quoted: {err!r}")
+    rc, out, err = run_model_full("var 1..5: x :: output_var;\n"
+                                  "constraint {1, 2} = {1, 2};\nconstraint x = 3;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"a set equality was answered: {out}")
+    require('"{1, 2} = {1, 2}"' in err,
+            f"the unencodable item was not quoted as written: {err!r}")
+
+
 def test_zero_duration_cumulative() -> None:
     """A task with duration 0 occupies no time point.
 
@@ -1784,6 +1871,7 @@ def main() -> int:
         test_cp_allsolutions_reif_clause()
         test_scalar_products()
         test_unreadable_model_is_not_silent()
+        test_bare_relation_constraint_items()
         test_zero_duration_cumulative()
         test_six_arg_regular()
         test_solve_annotations()

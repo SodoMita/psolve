@@ -105,6 +105,9 @@ typedef struct FZConstr {
     char **args;              /* raw argument strings (for simple cases) */
     int   nargs;
     int   handled;            /* set by handler */
+    /* The item as written, when the reader had to rewrite it (`x = 4` becomes
+       int_eq(x, 4)).  Diagnostics quote this, not the synthesised predicate. */
+    char *orig;
     struct FZConstr *next;
 } FZConstr;
 
@@ -129,6 +132,12 @@ typedef struct {
        NULL.  The engine has no decision strategies: the annotation is reported
        as ignored on stderr instead of being silently dropped, and the objective
        of an annotated minimize/maximize is still read (it used to be lost). */
+    /* A `constraint` item the reader cannot represent as a predicate or a
+       relation (`constraint not b;`, `constraint b1 \/ b2;`): the text of the
+       first such item.  It used to fall off the end of the reader's constraint
+       branch and be dropped silently, so the model answered was the model minus
+       that item.  fz_solve declines with the item quoted instead. */
+    char *bad_constr;
     char *search_ann;
     FZSearch search;               /* parsed form of search_ann (see above) */
     /* An objective the reader could not turn into a linear form (`x*x`, a name

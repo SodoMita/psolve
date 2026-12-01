@@ -1242,6 +1242,62 @@ ties, and an infeasible model), each compared against its own brute force for
 projective equality on the optimal set.  On the pre-change binary 8 of the 11
 fail.
 
+### 11.11 A bare relation constraint item was dropped, or read as a predicate
+
+FlatZinc's constraint item is `constraint <boolean expression>;`, and a relation
+is a boolean expression: `constraint x = 4;` is legal, and MiniZinc emits the
+`constraint 2 * x = 8;` shape for a multiple of a variable.  The reader required
+an identifier immediately after `constraint` and used it as the *predicate name*,
+with two consequences:
+
+* `constraint x = 4;` became a call to a predicate named `x`, which no handler
+  knows, so the model was UNKNOWN -- and, before this change, with nothing on
+  stderr to say why;
+* an item that started with anything else (`constraint 2 * x = 8;`) failed the
+  same test and then fell off the end of the constraint branch, so **the item
+  was silently dropped** and the solver answered a model that is missing a
+  constraint:
+
+```
+var 1..5: x :: output_var; constraint 2 * x = 8; solve satisfy;
+before: x = 1;      # the constraint is gone; 2 * 1 != 8
+after:  x = 4;
+```
+
+The second is the serious one: it is an answer to a different model, which is
+exactly what this engine must never print.  The reader now captures the whole
+item, strips redundant outer parentheses, splits at the relation operator at
+bracket depth 0 (`=`, `==`, `!=`, `<`, `<=`, `>`, `>=` -- the last six were not
+even lexed before, so `constraint x < 4;` was a hard read error), and rewrites
+the two sides into the matching predicate, choosing the `bool_*` family when an
+operand is `true`/`false`; a lone boolean variable means `b = true`.
+Everything it still cannot represent -- `constraint not b;`,
+`constraint b1 \/ b2;`, two relations in one item -- is recorded in
+`FZModel.bad_constr` and the run declines naming the item **as written**:
+
+```
+flatzinc: constraint item "not b" is not a form this reader represents (a bare boolean formula): no verdict
+=====UNKNOWN=====
+```
+
+The same sweep gave every other silent default a reason, because an UNKNOWN with
+an empty stderr leaves the reader unable to tell a hard model from an unsupported
+one: a set-typed declaration, a constraint no lane can encode (now quoted by its
+source text, not by the synthesised predicate), a continuous output under `-a`, a
+mixed-integer or simplex lane with no verdict, an infeasibility that cannot be
+certified at the model's scaling, and an unbounded variable that makes
+UNSATISFIABLE uncertifiable.
+
+Pinned in `tools/fzn_semantics_test.py::test_bare_relation_constraint_items`:
+the relations (`x = 4`, `2 * x = 8`, `x = 2 + 2`, `(x = 4)`, a float `x = 2.5`, a
+subscripted `a[1] = 4`, `b = true`, a bare `b`, and every operator --
+`x < 4` gives 1, `x <= 4` gives 4, `x > 3` gives 4, `x >= 3` gives 3, `x == 4`,
+`x != 3` over `3..3` is UNSAT, `b < true` is `b = false`, and a chain
+`a[1] < a[2] < a[3]`), a two-variable `-a` enumeration
+of `a[1] = a[2]` that must print both points and the completion marker, and the
+three declines (`not b`, `b -> b`, a set equality) which must quote the item and
+print no model.  On the pre-change binary the first assertion fails.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
