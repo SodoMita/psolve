@@ -828,6 +828,20 @@ def test_two_dimensional_enumeration_differential() -> None:
                 f"2-D case {case}: {out.count('----------')} blocks for "
                 f"{len(expected)} tuples (duplicates?):\n{body}")
 
+    # A 2-D *view* over four scalars prints 81 distinct blocks, and a view whose
+    # cells repeat scalars prints the 9 projections, not 81 (the -a dedupe has to
+    # key on every cell of the declaration, not on the first extent).
+    out = run_model("var 1..3: X0;\nvar 1..3: X1;\nvar 1..3: X2;\nvar 1..3: X3;\n"
+                    "array [2..3, 5..6] of var 1..3: a :: output_array([2..3, 5..6])"
+                    " = array2d(2,3,5,6,[X0, X1, X2, X3]);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 81 and "==========" in out,
+            f"a free 2-D view: {out.count('----------')} blocks (expect 81)")
+    out = run_model("var 1..3: X0;\nvar 1..3: X1;\n"
+                    "array [1..2, 1..2] of var 1..3: a :: output_array([1..2, 1..2])"
+                    " = array2d(1,2,1,2,[X0, X1, X0, X1]);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 9 and "==========" in out,
+            f"a 2-D view with repeated cells: {out.count('----------')} blocks (expect 9)")
+
 
 def test_unknown_always_explains() -> None:
     """Every UNKNOWN must carry a one-line reason on stderr.
