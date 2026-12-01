@@ -1542,6 +1542,18 @@ def test_unreadable_model_is_not_silent() -> None:
     require("unexpected character '@'" in result.stderr,
             f"the reader did not name the offending character:\n{result.stderr!r}")
 
+    # A file with nothing in it (or only comments) is not a model: answering it
+    # with a satisfied `----------` claims a solution to nothing at all.
+    for source in ("", "% only a comment\n", "   \n\n"):
+        rc, out, err = run_model_full(source)
+        require(rc == 0 and "=====UNKNOWN=====" in out,
+                f"an empty model was {out!r}")
+        require("no solve item" in err, f"an empty model was not explained: {err!r}")
+        require("----------" not in out, f"an empty model printed a solution: {out}")
+    # a solve item alone is a legitimate (empty) satisfaction model
+    require("----------" in run_model("solve satisfy;\n"),
+            "an empty satisfaction model must still be solved")
+
 
 def run_model_full(source: str, *options: str):
     """(returncode, stdout, stderr) -- for the decline cases run_model() hides."""

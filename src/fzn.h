@@ -145,6 +145,10 @@ typedef struct {
        it; fz_solve declines rather than pick one. */
     char *dup_decl;
     int  nsolve;       /* solve items seen: more than one has no single answer */
+    /* Nothing at all was read: no declaration, no constraint, no solve item.
+       Such a file is not a model, and answering it with a satisfied `----------`
+       claims a solution to something that was never written. */
+    int  empty_file;
     char *search_ann;
     FZSearch search;               /* parsed form of search_ann (see above) */
     /* An objective the reader could not turn into a linear form (`x*x`, a name

@@ -1439,6 +1439,30 @@ set cells and its completion marker, a parameter set array element, `set_union`
 over two elements, and the out-of-range decline.  On the pre-change binary the
 first one answers UNKNOWN.
 
+### 11.16 An empty file is not a model
+
+A file with no declaration, no constraint and no solve item was answered
+`----------` -- a satisfied model with nothing in it.  There is no model on disk
+to be satisfied, and a driver that reads the marker cannot tell it from a real
+empty satisfaction model:
+
+```
+$ : > empty.fzn && fznsolve empty.fzn
+before: ----------
+after:  flatzinc: the file contains no declarations, no constraints and no solve item: no verdict
+        =====UNKNOWN=====
+```
+
+`solve satisfy;` alone still answers `----------` (that *is* an empty
+satisfaction model), and a file with declarations but no solve item is still
+read as `satisfy`, as before.
+
+Pinned in `tools/fzn_semantics_test.py::test_unreadable_model_is_not_silent`,
+which now also covers an empty file, a comment-only file and a whitespace-only
+file (all UNKNOWN with a reason, none of them printing `----------`), plus the
+`solve satisfy;`-only case that must still be solved.  The pre-change binary
+answers `----------` for all four.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

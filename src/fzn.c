@@ -1319,6 +1319,7 @@ int fz_read(const char*path,FZModel*m)
     free_toks(toks,nt);
     /* Two declarations of one name: no verdict is defensible for whichever
        one the constraint engine did not bind to. */
+    if(m->ndecl==0&&m->nconstr==0&&m->nsolve==0)m->empty_file=1;
     if(!m->nsolve)m->nsolve=1;   /* no solve item is read as `solve satisfy` */
     for(int i=0;i<m->ndecl&&!m->dup_decl;i++)
         for(int k=i+1;k<m->ndecl;k++)
@@ -7397,6 +7398,10 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     if(m->has_set_decl){fz_decline(sol,"a set-typed declaration is outside this bridge's representation");return;}
     /* A constraint item with no relation to rewrite (see FZModel.bad_constr):
        answering would be answering a model that is missing a constraint. */
+    if(m->empty_file){
+        fz_decline(sol,"the file contains no declarations, no constraints and no solve item");
+        return;
+    }
     if(m->nsolve>1){
         fz_decline(sol,"more than one solve item: no single answer is defensible");
         return;
