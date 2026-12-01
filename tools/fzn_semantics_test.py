@@ -1632,6 +1632,38 @@ def test_solve_annotations() -> None:
         solve=" :: seq_search([int_search(q, dom_w_deg, indomain_min, complete)])"))
     require("not applied" in r.stderr,
             f"an unsupported seq_search element was accepted silently: {r.stderr!r}")
+    # A hint must never change the enumerated SET -- only its order.  n-queens
+    # has a known solution count, so this checks enumeration completeness and
+    # hint invariance at once (8 -> 92, 9 -> 352).
+    def queens(n: int, ann: str = "") -> str:
+        lines = ["array [1..%d] of var 1..%d: q :: output_array([1..%d]);" % (n, n, n),
+                 "constraint all_different_int(q);"]
+        for i in range(1, n + 1):
+            for j in range(i + 1, n + 1):
+                lines.append("constraint int_lin_ne([1, -1], [q[%d], q[%d]], %d);"
+                             % (i, j, i - j))
+                lines.append("constraint int_lin_ne([1, -1], [q[%d], q[%d]], %d);"
+                             % (i, j, j - i))
+        lines.append("solve%s satisfy;" % ann)
+        return "\n".join(lines) + "\n"
+
+    for n, want in ((8, 92), (9, 352)):
+        plain = first_solution(queens(n))
+        require(plain.stdout.count("----------") == 1,
+                f"plain {n}-queens printed {plain.stdout.count('----------')} blocks")
+        res = run_all(queens(n))
+        require(res.stdout.count("----------") == want and "==========" in res.stdout,
+                f"-a {n}-queens: {res.stdout.count('----------')} blocks, want {want}")
+        hinted = run_all(queens(n, " :: int_search(q, input_order, indomain_max, complete)"))
+        require(hinted.stdout.count("----------") == want,
+                f"a hint changed the {n}-queens solution set: "
+                f"{hinted.stdout.count('----------')} blocks, want {want}")
+        key = lambda out: sorted(ln for ln in out.splitlines() if ln.startswith("q = "))
+        require(key(res.stdout) == key(hinted.stdout),
+                f"a hint changed WHICH {n}-queens solutions are enumerated")
+        require(res.stdout.splitlines()[0] != hinted.stdout.splitlines()[0],
+                f"the hint did not reorder the {n}-queens enumeration")
+
     # A strategy this engine cannot express is reported, not silently accepted;
     # so is a variable list it cannot map (a subscripted name).
     for ann in ("dom_w_deg", "occurrence"):
