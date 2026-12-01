@@ -75,6 +75,21 @@ typedef struct {
     /* not stored in detail; predicate decls are skipped (builtins known) */
 } FZPred;
 
+/* A parsed search annotation (`solve :: int_search([x, y], first_fail,
+   indomain_min, complete) ...`).  Search hints are advisory in MiniZinc; this
+   engine applies the ones it has an exact counterpart for -- the CP search's
+   variable choice (first_fail is its default, input_order the alternative) and
+   its value order (indomain_min is the default, indomain_max the alternative) --
+   and reports the rest instead of pretending.  `prio` lists the variables the
+   annotation names, in its order: they are branched on first. */
+typedef struct {
+    int  valid;       /* 1 = understood and applied by the CP search */
+    int  var_choice;  /* 0 = first_fail (smallest domain), 1 = input_order */
+    int  val_choice;  /* 0 = indomain_min, 1 = indomain_max */
+    int  nprio;
+    int *prio;
+} FZSearch;
+
 /* a linear term list used both for constraint rows and the objective */
 typedef struct {
     int   n;
@@ -115,6 +130,7 @@ typedef struct {
        as ignored on stderr instead of being silently dropped, and the objective
        of an annotated minimize/maximize is still read (it used to be lost). */
     char *search_ann;
+    FZSearch search;               /* parsed form of search_ann (see above) */
     /* An objective the reader could not turn into a linear form (`x*x`, a name
        that is not a variable, `div`/`mod`...).  The solve item used to fall
        back to `satisfy` in silence, so a MINIMIZE model was answered with an
@@ -156,6 +172,7 @@ typedef struct {
     long  fx_solves;     /* MIP path: relaxations handed to the exact fx solver */
     long  node_limit;
     int   all_solutions; /* 1 = output all solutions / intermediate incumbents */
+    int   search_honored; /* the CP search applied the model's annotation */
     int   num_solutions; /* number of solutions output */
 } FZSolution;
 

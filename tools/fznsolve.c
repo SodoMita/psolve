@@ -148,6 +148,19 @@ int main(int argc,char**argv)
         printf("%%%%mzn-stat: solveTime=%.6f\n", secs);   /* microsecond resolution */
         printf("%%%%mzn-stat-end\n");
     }
+    /* Search annotations are advisory, and the CP search applies the two
+       choices it has an exact counterpart for (first_fail/input_order,
+       indomain_min/indomain_max) for the variables the annotation names.  Report
+       the ones that were NOT applied -- a strategy this engine cannot express, a
+       seq_search, or an annotation on a model a non-CP lane answered -- instead
+       of leaving the reader to assume the hint took effect. */
+    if (m.search_ann && !sol.search_honored) {
+        char buf[200];
+        size_t n = strlen(m.search_ann);
+        snprintf(buf, sizeof buf, "%.160s", m.search_ann);
+        fprintf(stderr, "fznsolve: search annotation not applied (unsupported strategy, or the answering lane has no decision strategies): %s%s\n",
+                buf, n >= 160 ? "..." : "");
+    }
     /* status 4 is "a search limit truncated the search", and it prints as
        =====UNKNOWN===== like every other honest decline.  Say WHICH limit: the
        MIP lane's default node cap (200000) is otherwise invisible, so a large

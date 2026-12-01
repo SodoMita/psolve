@@ -4227,6 +4227,15 @@ typedef struct CPShopTag{
 
 static int cp_shop_push_bound(CP*cp,CPShop*S);
 
+/* Search-annotation hints (FZSearch), set once per fz_cp_try call.  They only
+   reorder the search -- variable choice and value order -- so they can change
+   which solution is found first and how fast, never which solutions exist.  The
+   engine's own order is first_fail + indomain_min; those are exactly the two
+   defaults of the MiniZinc annotation vocabulary this understands. */
+static int cp_hint_valid=0,cp_hint_var=0,cp_hint_val=0,cp_hint_nprio=0;
+static int cp_hint_used=0;   /* the hinted branch was actually taken */
+static const int *cp_hint_prio=NULL;
+
 /* Variable order for scheduling models: take the unfixed searchable
    variable with the smallest *index*, i.e. declaration order (the placement
    order of the tasks), and leave `mk` to the end.  Everything else is
@@ -4283,6 +4292,21 @@ static int cp_solve_rec(CP*cp,CPCR*cr,int nc,unsigned char*searchme,double*outx,
        delay information and lets the disjunctive propagation bite. */
     int best=-1,bestsz=INT_MAX;
     if(shop) best=cp_shop_pick_var(cp,shop,searchme);
+    /* annotation: the named variables first, in the annotation's order */
+    if(best<0&&cp_hint_valid){
+        for(int i=0;i<cp_hint_nprio&&best<0;i++){
+            int v=cp_hint_prio[i];
+            if(v<0||v>=cp->nvars||!searchme[v]) continue;
+            if(cp->bounded[v]&&!cp_fixed(cp,v)) best=v;
+        }
+    }
+    /* annotation: input_order over everything else (first_fail is below) */
+    if(best<0&&cp_hint_valid&&cp_hint_var==1){
+        for(int v=0;v<cp->nvars&&best<0;v++){
+            if(!searchme[v]) continue;
+            if(cp->bounded[v]&&!cp_fixed(cp,v)) best=v;
+        }
+    }
     if(best<0) for(int v=0;v<cp->nvars;v++){    /* MRV fallback */
         if(!searchme[v]) continue;     /* non-search vars (unconstrained AND
                                           non-output) cannot affect a leaf
@@ -4329,8 +4353,11 @@ static int cp_solve_rec(CP*cp,CPCR*cr,int nc,unsigned char*searchme,double*outx,
         if(all && on_solution){ on_solution(outx,0.0,ud); return 3; }
         return 2;
     }
+    if(cp_hint_valid)cp_hint_used=1;
     int64_t *vals=cp->vals[best]; int nvals=cp->nvals[best];
-    for(int i=0;i<nvals;i++){
+    for(int ii=0;ii<nvals;ii++){
+        /* indomain_max walks the domain down to its smallest value */
+        int i=(cp_hint_valid&&cp_hint_val==1)?(nvals-1-ii):ii;
         CP br; cp_copy(&br,cp);
         cp_assign(&br,best,vals[i]);
         int rr=cp_solve_rec(&br,cr,nc,searchme,outx,depth+1,all,on_solution,ud,opt,nodectr,suspect,shop);
@@ -5477,7 +5504,26 @@ static int cp_shop_apply(CP*cp,CPCR*cr,int nc,CPOptCtx*opt,double*outx,long*node
 }
 
 /* top-level CP attempt. returns 1 if handled (sol->status set), 0 to fall back to MIP. */
+static int fz_cp_try_body(const FZModel*m,FZSolution*sol);
+
 static int fz_cp_try(const FZModel*m,FZSolution*sol){
+    /* Announce nothing: the hints are advisory and only reorder the search.
+       `search_honored` tells the CLI whether the annotation was applied, so a
+       hint that this engine cannot express is reported rather than silently
+       dropped (and a hint that a non-CP lane answered is reported too). */
+    cp_hint_valid=m->search.valid;cp_hint_var=m->search.var_choice;
+    cp_hint_val=m->search.val_choice;cp_hint_nprio=m->search.nprio;
+    cp_hint_prio=m->search.prio;cp_hint_used=0;
+    int r=fz_cp_try_body(m,sol);
+    /* A specialised route inside the engine (Régin all_different, the
+       scheduling construction) can answer without the hinted search running at
+       all; then the annotation was NOT applied, however correct the answer. */
+    if(r&&cp_hint_valid&&cp_hint_used)sol->search_honored=1;
+    cp_hint_valid=0;cp_hint_nprio=0;cp_hint_prio=NULL;
+    return r;
+}
+
+static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
     int nv=m->nvars;
     /* nv==0 satisfy models (all-const constraints, e.g. regression pins on
        const facts) are decidable by propagation+verify alone; optimization

@@ -798,6 +798,8 @@ static int fz_int_literal_inexact(const char*txt,size_t len)
     return a > (1ULL<<53);                     /* 2^53: last exactly-dense integer */
 }
 
+static void fz_parse_search(FZModel*m);
+
 int fz_read(const char*path,FZModel*m)
 {
     if(!path||!m)return -1;
@@ -1181,7 +1183,92 @@ int fz_read(const char*path,FZModel*m)
     }
     free_toks(toks,nt);
     psolve_free(src);
+    fz_parse_search(m);      /* names -> solver indices (needs every decl) */
     return 0;
+}
+
+/* Read the solve item's search annotation into FZModel.search.
+   Understood: a bare `int_search(mini, mini, mini, complete)` or
+   `bool_search(...)` whose variable list is scalars and/or whole arrays, with
+   `first_fail`/`input_order` and `indomain_min`/`indomain_max`.  Anything else
+   (`seq_search`, `dom_w_deg`, `restart_luby`, a subscripted variable, a
+   `not_first`-style argument...) leaves `valid` at 0 so the CLI can say the
+   hint was not applied instead of pretending it was. */
+static void fz_parse_search(FZModel*m){
+    m->search.valid=0;m->search.nprio=0;m->search.prio=NULL;
+    if(!m->search_ann)return;
+    const char*t=m->search_ann;
+    while(*t==' '||*t=='\t'||*t=='\n')t++;
+    const char*head=NULL;int headlen=0;
+    if(strncmp(t,"int_search",10)==0){head=t+10;headlen=10;}
+    else if(strncmp(t,"bool_search",11)==0){head=t+11;headlen=11;}
+    if(!head)return;
+    while(*head==' '||*head=='\t')head++;
+    if(*head!='(')return;
+    const char*close=strrchr(head,')');
+    if(!close)return;
+    /* split the argument list at top-level commas */
+    const char*args[4]={0};size_t lits[4]={0};
+    int na=0,depth=0;const char*start=head+1;
+    for(const char*p=head+1;p<close;p++){
+        if(*p=='['||*p=='('||*p=='{')depth++;
+        else if(*p==']'||*p==')'||*p=='}')depth--;
+        else if(*p==','&&depth==0){
+            if(na<4){args[na]=start;lits[na]=(size_t)(p-start);}
+            na++;start=p+1;
+        }
+    }
+    if(na<4){args[na]=start;lits[na]=(size_t)(close-start);}
+    na++;
+    if(na<4)return;
+    for(int i=0;i<4;i++){                 /* trim each argument */
+        while(lits[i]>0&&(*args[i]==' '||*args[i]=='\t'||*args[i]=='\n')){args[i]++;lits[i]--;}
+        while(lits[i]>0&&(args[i][lits[i]-1]==' '||args[i][lits[i]-1]=='\t'||args[i][lits[i]-1]=='\n'))lits[i]--;
+    }
+    static const char*var_names[2]={"first_fail","input_order"};
+    static const char*val_names[2]={"indomain_min","indomain_max"};
+    int vc=-1,vcx=-1;
+    for(int i=0;i<2;i++){
+        if(lits[1]==strlen(var_names[i])&&strncmp(args[1],var_names[i],lits[1])==0)vc=i;
+        if(lits[2]==strlen(val_names[i])&&strncmp(args[2],val_names[i],lits[2])==0)vcx=i;
+    }
+    if(vc<0||vcx<0)return;
+    /* variable list: `[a, b, c]`, a single `a` (an array: all its elements),
+       or a mix of scalars and whole arrays */
+    const char*vs=args[0];size_t vl=lits[0];
+    while(vl>0&&(*vs==' '||*vs=='\t')){vs++;vl--;}
+    while(vl>0&&(vs[vl-1]==' '||vs[vl-1]=='\t'))vl--;
+    int bracketed=(vl>=2&&vs[0]=='['&&vs[vl-1]==']');
+    if(bracketed){vs++;vl-=2;}
+    int cap=8,np=0;int*prio=(int*)psolve_malloc((size_t)cap*sizeof(int));
+    const char*p=vs;const char*end=vs+vl;
+    while(p<end){
+        while(p<end&&(*p==' '||*p=='\t'))p++;
+        const char*s0=p;
+        while(p<end&&(isalnum((unsigned char)*p)||*p=='_'))p++;
+        size_t nl=(size_t)(p-s0);
+        if(nl==0){np=-1;break;}
+        while(p<end&&(*p==' '||*p=='\t'))p++;
+        if(p<end&&*p=='['){np=-1;break;}      /* subscripted: not understood */
+        int found=-1;
+        for(int d=0;d<m->ndecl;d++){
+            FZDecl*decl=&m->decls[d];
+            if(!decl->is_var||!decl->name)continue;
+            if(strlen(decl->name)==nl&&strncmp(decl->name,s0,nl)==0){found=d;break;}
+        }
+        if(found<0){np=-1;break;}
+        FZDecl*decl=&m->decls[found];
+        for(int e=0;e<decl->n;e++){
+            int vi=decl->base_idx+e;
+            if(np>=cap){cap*=2;prio=(int*)psolve_realloc((void**)&prio,(size_t)cap*sizeof(int));}
+            prio[np++]=vi;
+        }
+        while(p<end&&*p!='\0'&&(*p==' '||*p=='\t'||*p==','))p++;
+    }
+    if(np<0){psolve_free(prio);return;}
+    m->search.valid=1;m->search.var_choice=vc;m->search.val_choice=vcx;
+    m->search.nprio=np;m->search.prio=prio;
+    (void)headlen;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1617,12 +1704,36 @@ static int csp_propagate(CspDom *doms, int nvars, CspAllDiff *ads, int nads, Csp
     }
     return 0;
 }
+/* Search-annotation hints for the CSP search below (FZSearch).  Installed by
+   csp_try_alldiff / csp_try_nonlinear, cleared when the search returns, and
+   reported through FZSolution.search_honored: they reorder the search only, so
+   the solution set is untouched and only the first solution found changes. */
+static int csp_hint_valid=0,csp_hint_var=0,csp_hint_val=0,csp_hint_nprio=0;
+static int csp_hint_used=0;   /* the hinted branch was actually taken */
+static const int *csp_hint_prio=NULL;
+
+static void csp_set_hints(const FZModel*m){
+    csp_hint_valid=m->search.valid;csp_hint_var=m->search.var_choice;
+    csp_hint_val=m->search.val_choice;csp_hint_nprio=m->search.nprio;
+    csp_hint_prio=m->search.prio;csp_hint_used=0;
+}
+
 static int csp_dfs(CspDom *doms, int nvars, CspAllDiff *ads, int nads, CspLin *lins, int nlins, CspNe *nes, int nnes, long *sol, int *nodes, int node_limit){
     if(psolve_stop()) return 2;
     if((*nodes)++ > node_limit) return 2;
     if(csp_propagate(doms,nvars,ads,nads,lins,nlins,nes,nnes)==-1) return 0;
     int best=-1; int best_sz=1000;
-    for(int i=0;i<nvars;i++) if(!doms[i].assigned){
+    if(csp_hint_valid){
+        /* the annotation's variables first, in its order */
+        for(int i=0;i<csp_hint_nprio&&best<0;i++){
+            int v=csp_hint_prio[i];
+            if(v>=0&&v<nvars&&!doms[v].assigned) best=v;
+        }
+        /* input_order: first unassigned by index (first_fail is below) */
+        if(best<0&&csp_hint_var==1)
+            for(int i=0;i<nvars&&best<0;i++) if(!doms[i].assigned) best=i;
+    }
+    if(best<0) for(int i=0;i<nvars;i++) if(!doms[i].assigned){
         int sz;
         if(doms[i].has_mask) sz=__builtin_popcountll(doms[i].mask);
         else sz=(int)(doms[i].hi - doms[i].lo + 1);
@@ -1640,7 +1751,10 @@ static int csp_dfs(CspDom *doms, int nvars, CspAllDiff *ads, int nads, CspLin *l
         // interval large: try middle values first, but for heuristic we only have small domains with mask
         for(long v=d->lo; v<=d->hi && nvals<64; v++) vals[nvals++]=v;
     }
-    for(int k=0;k<nvals;k++){
+    if(csp_hint_valid)csp_hint_used=1;
+    for(int kk=0;kk<nvals;kk++){
+        /* indomain_max walks the domain down to its smallest value */
+        int k=(csp_hint_valid&&csp_hint_val==1)?(nvals-1-kk):kk;
         CspDom *copy=(CspDom*)psolve_malloc((size_t)nvars*sizeof(CspDom));
         memcpy(copy,doms,(size_t)nvars*sizeof(CspDom));
         if(csp_assign(&copy[best], vals[k])==-1){ psolve_free(copy); continue; }
@@ -1654,6 +1768,7 @@ static int csp_dfs(CspDom *doms, int nvars, CspAllDiff *ads, int nads, CspLin *l
 /* Try to solve bounded CSP with all_different + int_lin_eq. Returns 1 if solved and fills out (size m->nvars), 0 otherwise. */
 static int csp_try_alldiff(const FZModel *m, double *out){
     if(m->solve_kind!=0) return 0;
+    csp_set_hints(m);
     int nvars=m->nvars;
     if(nvars<=0 || nvars>256) return 0;
     // check all integer vars have finite bounds and domain size <=64 and not gapped
@@ -1884,6 +1999,7 @@ static void add_divisor(long d, long *list, int *n, int cap){
 }
 static int cmp_long(const void *a,const void *b){ long la=*(const long*)a, lb=*(const long*)b; return (la>lb)-(la<lb); }
 static int csp_try_nonlinear(const FZModel *m, double *out){
+    csp_set_hints(m);
     // only for satisfy, with int_times chain
     if(m->solve_kind!=0) return 0;
     int nvars=m->nvars;
@@ -7077,17 +7193,6 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     /* Integer data the reader cannot hold exactly (see FZModel.inexact_int):
        every lane starts from doubles, so the model has already been rounded and
        any verdict would be about a different model than the one on disk. */
-    /* The engine has no decision strategies (no LCG, no restarts, no per-lane
-       search): an annotation that asks for one is reported, never silently
-       accepted.  It is advisory in MiniZinc too, so the model is still solved
-       -- with this engine's own order. */
-    if(m->search_ann){
-        char buf[200];
-        size_t n=strlen(m->search_ann);
-        snprintf(buf,sizeof buf,"%.160s",m->search_ann);
-        fprintf(stderr,"flatzinc: search annotation ignored (the engine has no decision strategies): %s%s\n",
-                buf, n>=160?"...":"");
-    }
     if(m->inexact_int){
         fprintf(stderr,"flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
         sol->status=2;return;
@@ -7249,6 +7354,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
                 if(csp_try_nonlinear(m, tmp)){
                     for(int i=0;i<nv;i++) sol->x[i]=tmp[i];
                     sol->status=0; sol->nodes=0;
+                    if(m->search.valid&&csp_hint_used)sol->search_honored=1;
                     psolve_free(tmp);
                     for(int r=0;r<b.nrows;r++){psolve_free(b.rows[r].idx);psolve_free(b.rows[r].coef);}psolve_free(b.rows);psolve_free(b.lo);psolve_free(b.hi);psolve_free(b.haslo);psolve_free(b.hashi);psolve_free(b.isint);
                     return;
@@ -7261,6 +7367,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
             if(csp_try_alldiff(m, tmp)){
                 for(int i=0;i<nv;i++) sol->x[i]=tmp[i];
                 sol->status=0; sol->nodes=0;
+                if(m->search.valid&&csp_hint_used)sol->search_honored=1;
                 psolve_free(tmp);
                 for(int r=0;r<b.nrows;r++){psolve_free(b.rows[r].idx);psolve_free(b.rows[r].coef);}psolve_free(b.rows);psolve_free(b.lo);psolve_free(b.hi);psolve_free(b.haslo);psolve_free(b.hashi);psolve_free(b.isint);
                 return;
@@ -7452,6 +7559,7 @@ void fz_model_free(FZModel*m){
     FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c);c=nx;}
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
     psolve_free(m->search_ann);m->search_ann=NULL;
+    psolve_free(m->search.prio);m->search.prio=NULL;m->search.nprio=0;
     psolve_free(m->objective_bad);m->objective_bad=NULL;
     memset(m,0,sizeof(*m));
 }

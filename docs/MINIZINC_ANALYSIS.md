@@ -1085,18 +1085,39 @@ optimality claim to warn the reader.  The annotation is now consumed (parens,
 brackets and braces balanced, stopping at `satisfy`/`minimize`/`maximize`) and the
 objective is read exactly as in an unannotated model.
 
-The strategy itself is still not implemented -- there is no LCG, no restarts and
-no per-lane decision strategy (see the gap list below) -- so the annotation is
-reported instead of being accepted silently:
+**The annotation is now applied** for the part this engine has an exact
+counterpart for.  The searches in `src/fz_cp.inc` and the CSP fallback in
+`src/fzn.c` are branch-and-propagate loops, so a decision strategy is a *search
+order*, and two of the four MiniZinc choices map onto theirs exactly:
+
+| annotation | engine |
+|---|---|
+| `first_fail` (smallest domain) | the engine default, kept |
+| `input_order` | first unfixed variable by index |
+| `indomain_min` | the engine default (ascending) |
+| `indomain_max` | descending |
+
+The variables the annotation names are branched on first, in the annotation's
+order (a whole array name expands to its elements).  Because these only reorder
+the search, they can change *which* solution is found first and how fast -- never
+which solutions exist, so every enumeration gate still sees the same set.
+
+What is *not* applied is reported, not swallowed: `seq_search`, an unsupported
+choice (`dom_w_deg`, `occurrence`, `split`, `restart_*`, ...), a variable list
+with subscripts (`[q[1], q[2]]`), and -- this one matters -- a model that a
+specialised route answered without running the hinted search at all (the
+matching-based `all_different` fast path, the scheduling construction, or any
+non-CP lane):
 
 ```
-flatzinc: search annotation ignored (the engine has no decision strategies): int_search([x], first_fail, indomain_min, complete)
+fznsolve: search annotation not applied (unsupported strategy, or the answering lane has no decision strategies): int_search(q, input_order, indomain_max, complete)
 ```
 
-That is advisory in MiniZinc too, so the model is still solved, in this engine's
-own order.  Pinned in `tools/fzn_semantics_test.py`
-(`test_solve_annotations`: annotated maximize/minimize over the CP lane, an
-annotated float objective over the MIP lane, and the notice itself).
+Pinned in `tools/fzn_semantics_test.py` (`test_solve_annotations`): the same
+table model prints `[1,1]` unannotated, `[3,3]` under `indomain_max` and `[1,1]`
+under `indomain_min` (with no notice); `int_times` moves from `a = 2` to `a = 6`
+under `input_order` + `indomain_max`; `dom_w_deg`, `occurrence` and a subscripted
+variable list are solved but reported.
 
 ### 11.8 A truncated search says which limit truncated it
 

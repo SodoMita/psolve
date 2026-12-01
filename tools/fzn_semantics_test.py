@@ -1576,10 +1576,61 @@ def test_solve_annotations() -> None:
         path.unlink(missing_ok=True)
     require(result.returncode == 0, f"annotated satisfy failed: {result.stderr}")
     require("q = array1d(1..3, [" in result.stdout, f"annotated satisfy: {result.stdout}")
-    require("search annotation ignored" in result.stderr,
-            f"the ignored strategy was not reported: {result.stderr!r}")
+    require("search annotation not applied" in result.stderr,
+            f"the unapplied strategy was not reported: {result.stderr!r}")
     require("seq_search" in result.stderr,
             f"the notice does not name the annotation: {result.stderr!r}")
+
+    # The two choices this engine has an exact counterpart for ARE applied, and
+    # they change which solution is found first (never which solutions exist).
+    def first_solution(text: str):
+        with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+            f.write(text)
+            path = pathlib.Path(f.name)
+        try:
+            r = subprocess.run([str(SOLVER), str(path)], text=True,
+                               capture_output=True, timeout=20)
+        finally:
+            path.unlink(missing_ok=True)
+        return r
+
+    table = ("array [1..2] of var 1..3: q :: output_array([1..2]);\n"
+             "constraint table_int(q, [1,1, 1,2, 2,1, 3,3]);\n"
+             "solve{solve} satisfy;\n")
+    plain = first_solution(table.format(solve=""))
+    hi = first_solution(table.format(
+        solve=" :: int_search(q, input_order, indomain_max, complete)"))
+    lo = first_solution(table.format(
+        solve=" :: int_search(q, input_order, indomain_min, complete)"))
+    require("q = array1d(1..2, [1, 1]);" in plain.stdout,
+            f"unannotated default order: {plain.stdout}")
+    require("q = array1d(1..2, [3, 3]);" in hi.stdout,
+            f"indomain_max was not applied: {hi.stdout}")
+    require("q = array1d(1..2, [1, 1]);" in lo.stdout,
+            f"indomain_min was not applied: {lo.stdout}")
+    require("not applied" not in hi.stderr and "not applied" not in lo.stderr,
+            f"an applied annotation was reported as unapplied: {hi.stderr!r}")
+    # a network of non-linear constraints reaches the same search
+    nonlin = ("var 1..6: a :: output_var;\nvar 1..6: b :: output_var;\n"
+              "var 1..40: c :: output_var;\nconstraint int_times(a, b, c);\n"
+              "constraint int_eq(c, 12);\nsolve{solve} satisfy;\n")
+    require("a = 2;" in first_solution(nonlin.format(solve="")).stdout,
+            "int_times default order changed")
+    require("a = 6;" in first_solution(nonlin.format(
+        solve=" :: int_search([a, b], input_order, indomain_max, complete)")).stdout,
+        "annotated int_times search was not applied")
+    # A strategy this engine cannot express is reported, not silently accepted;
+    # so is a variable list it cannot map (a subscripted name).
+    for ann in ("dom_w_deg", "occurrence"):
+        r = first_solution(table.format(
+            solve=" :: int_search(q, %s, indomain_min, complete)" % ann))
+        require("q = array1d(1..2, [" in r.stdout, f"{ann}: {r.stdout}")
+        require("not applied" in r.stderr, f"{ann} was not reported: {r.stderr!r}")
+    r = first_solution(table.format(
+        solve=" :: int_search([q[1], q[2]], input_order, indomain_max, complete)"))
+    require("q = array1d(1..2, [" in r.stdout, f"subscripted list: {r.stdout}")
+    require("not applied" in r.stderr,
+            f"a subscripted variable list was accepted silently: {r.stderr!r}")
     # A truncated search prints UNKNOWN like every other honest decline; the CLI
     # has to say which limit did it, or the MIP lane's default node cap (200000)
     # is invisible and the user has no idea that -n lifts it.
