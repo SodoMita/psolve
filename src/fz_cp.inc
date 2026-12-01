@@ -2294,8 +2294,12 @@ static void fz_output_pins(const FZModel*m,unsigned char*pin){
     for(int d=0;d<m->ndecl;d++){
         FZDecl*dd=&m->decls[d];
         if(!dd->is_var||!dd->is_output) continue;
-        if(dd->alias_idx){ for(int e=0;e<dd->n;e++) if(dd->alias_idx[e]>=0) pin[dd->alias_idx[e]]=1; }
-        else if(!dd->is_alias){ for(int e=0;e<dd->n;e++) pin[dd->base_idx+e]=1; }
+        /* every cell of a 2-D output array is an output: pinning only the
+           first extent's worth left the rest unassigned, and they printed as
+           their calloc value (0), outside the declared domain. */
+        int cells=fz_decl_cells(dd);
+        if(dd->alias_idx){ for(int e=0;e<cells;e++) if(dd->alias_idx[e]>=0) pin[dd->alias_idx[e]]=1; }
+        else if(!dd->is_alias){ for(int e=0;e<cells;e++) pin[dd->base_idx+e]=1; }
     }
 }
 
@@ -5753,9 +5757,12 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
            prints each distinct output solution exactly once. */
         FZSolveCtx ctx; memset(&ctx,0,sizeof(ctx)); ctx.m=m; ctx.sol=sol;
         ctx.dedupe_outputs=1;
+        /* the key length must match what fz_seen_output fills: fz_decl_cells
+           words per output declaration (a 2-D array is n*n2 cells) */
         for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
-            if((size_t)m->decls[d].n>SIZE_MAX-ctx.key_len)psolve_fail(PSOLVE_ERR_OOM);
-            ctx.key_len+=(size_t)m->decls[d].n;
+            size_t per=(size_t)fz_decl_cells(&m->decls[d]);
+            if(per>SIZE_MAX-ctx.key_len)psolve_fail(PSOLVE_ERR_OOM);
+            ctx.key_len+=per;
         }
         if(ctx.key_len>SIZE_MAX/sizeof(uint64_t))psolve_fail(PSOLVE_ERR_OOM);
         ctx.scratch=(uint64_t*)psolve_calloc(ctx.key_len?ctx.key_len:1,sizeof(uint64_t));

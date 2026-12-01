@@ -1463,6 +1463,56 @@ file (all UNKNOWN with a reason, none of them printing `----------`), plus the
 `solve satisfy;`-only case that must still be solved.  The pre-change binary
 answers `----------` for all four.
 
+### 11.17 `a[i, j]`, and a printed answer that respects its own domains
+
+Two follow-ons from 11.14, both about the 2-D surface:
+
+* **The subscript.** `a[i, j]` -- the shape MiniZinc writes for a declared 2-D
+  array -- was not readable: `parse_primary` took one index and required `]`, so
+  every such model answered UNKNOWN.  A second constant index now flattens
+  row-major, `elem = (i - l1)*n2 + (j - l2)`, for the variable and the parameter
+  case alike; a variable index, a fractional one and an out-of-range subscript
+  all still decline (the last one naming the item).
+* **The cells a lane walks.**  The CP lane's output pinning and its `-a` dedupe
+  key still looped over `decl->n`, i.e. the first extent.  Cells past the first
+  row were never pinned by the search, so they printed their calloc value:
+
+```
+array [1..2,1..2] of var 1..3: a;
+constraint int_lin_eq([1,1],[a[1,1], a[2,2]], 5); constraint a[1,1] = 2;
+before: a = array2d(1..2, 1..2, [2, 1, 0, 3]);      # 0 is outside var 1..3
+after:  a = array2d(1..2, 1..2, [2, 1, 1, 3]);
+```
+
+The dedupe key had the mirror-image problem: `fz_seen_output` filled one word
+per cell while that lane sized the key by `decl->n`, a buffer overrun for any
+2-D output under `-a`.
+
+**The invariant that should have caught it.**  Nothing checked the assignment
+before printing, so "SAT" could be a model that violates the model on disk.
+`fz_domains_ok_assign` now walks every *output* declaration -- declared bounds,
+integrality, boolean 0/1, the exact set-domain list, and set-membership columns
+for 0/1 -- and the driver refuses to print a verdict otherwise:
+
+```
+fznsolve: the assignment violates a declared domain (a variable left unassigned or out of range): no verdict
+=====UNKNOWN=====
+```
+
+In `-a` mode the same check runs inside the dedupe filter (solutions are printed
+as they are found), and a rejected solution makes the run end UNKNOWN without
+the completion marker.  The check can only ever *remove* a claim: it never
+rounds a value or invents one, and it is restricted to output declarations
+because a non-output variable is never printed.  Restoring the pinning bug in a
+scratch build reproduces the UNKNOWN, which is how the guard was verified.
+
+Pinned in `tools/fzn_semantics_test.py`: `test_two_dimensional_arrays` now also
+covers `a[1, 1]`, an offset `a[2, 6]`/`a[3, 5]` pair, a linear row over two
+subscripts (the model whose answer used to print `0`), a 2-D parameter
+subscript, and the out-of-range decline; `test_unknown_always_explains` pins
+that an infeasible `-a` run still says UNSATISFIABLE and that a valid `-a`
+enumeration is not swallowed by the new check.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

@@ -22,6 +22,9 @@ typedef struct { TK kind; char*text; long ival; double fval; size_t start,end; }
 /* Every diagnostic the bridge emits goes through one counter, so the CLI can
    tell whether an UNKNOWN already has a reason. */
 static int fz_diag_count=0;
+/* set when an enumerated solution failed the declared-domain check */
+static int fz_bad_solution=0;
+int fz_saw_bad_solution(void){return fz_bad_solution;}
 #define FZ_SAY(...) (fz_diag_count++, fprintf(stderr,__VA_ARGS__))
 int fz_diagnosed(void){ return fz_diag_count>0; }
 
@@ -111,6 +114,8 @@ typedef struct { int is_array; int n; Lin*els; } Expr;
 static Expr parse_expr(const char*s,size_t*pos,FZModel*m,int*err);
 static Expr parse_mul(const char*s,size_t*pos,FZModel*m,int*err);
 FZDecl* find_decl(FZModel*m,const char*name);
+static int fz_decl_cells(const FZDecl*d);   /* one declaration's cell count */
+
 /* Integer/float expression resolution must never pick up a set declaration:
    its columns are membership bits, not a value, so a set name in arithmetic
    position is a type error that has to surface as UNKNOWN instead of silently
@@ -143,18 +148,45 @@ static Expr parse_primary(const char*s,size_t*pos,FZModel*m,int*err)
     if(isalpha((unsigned char)c)||c=='_'){
         char name[128];int k=0;while(k<127&&is_ident_ch((unsigned char)s[*pos]))name[k++]=s[(*pos)++];name[k]=0;
         while(isspace((unsigned char)s[*pos]))(*pos)++;
-        if(s[*pos]=='['){/* array element */
+        if(s[*pos]=='['){/* array element, 1-D or `a[i, j]` of a 2-D declaration */
             (*pos)++;Expr ix=parse_expr(s,pos,m,err);if(*err){lin_free(&e.els[0]);psolve_free(e.els);return e;}
-            while(isspace((unsigned char)s[*pos]))(*pos)++;
-            if(s[*pos]!=']'){expr_free2(&ix);*err=1;return e;}
-            (*pos)++;
             if(ix.is_array||ix.n!=1||ix.els[0].n!=0||fabs(ix.els[0].constant-round(ix.els[0].constant))>1e-12){  /* TOLSHEET TOL-FZN-INTCONST */
                 expr_free2(&ix);*err=1;return e;
             }
+            while(isspace((unsigned char)s[*pos]))(*pos)++;
             long ival=(long)llround(ix.els[0].constant);expr_free2(&ix);
+            long jval=0; int have_j=0;
+            if(s[*pos]==','){
+                /* second subscript of a 2-D declaration.  MiniZinc writes
+                   `a[i, j]` for a declared 2-D array; only constant indices
+                   resolve here (a variable index needs the element encoding). */
+                (*pos)++;
+                Expr jx=parse_expr(s,pos,m,err);
+                if(*err){lin_free(&e.els[0]);psolve_free(e.els);return e;}
+                if(jx.is_array||jx.n!=1||jx.els[0].n!=0||
+                   fabs(jx.els[0].constant-round(jx.els[0].constant))>1e-12){  /* TOLSHEET TOL-FZN-INTCONST */
+                    expr_free2(&jx);*err=1;return e;
+                }
+                jval=(long)llround(jx.els[0].constant);expr_free2(&jx);
+                have_j=1;
+                while(isspace((unsigned char)s[*pos]))(*pos)++;
+            }
+            if(s[*pos]!=']'){*err=1;return e;}
+            (*pos)++;
             FZDecl*d=find_decl_scalar(m,name);
-            int elem=d?(int)(ival-d->index_lo):-1;
-            if(!d||!d->is_array||elem<0||elem>=d->n){*err=1;return e;}
+            int elem=-1;
+            if(d&&d->is_array){
+                if(have_j){
+                    long row=ival-d->index_lo, col=jval-d->index_lo2;
+                    if(d->n2>0&&row>=0&&row<d->n&&col>=0&&col<d->n2)
+                        elem=(int)(row*d->n2+col);
+                    else elem=-1;
+                } else {
+                    elem=(int)(ival-d->index_lo);
+                    if(elem<0||elem>=fz_decl_cells(d))elem=-1;
+                }
+            }
+            if(elem<0){*err=1;return e;}
             if(d->is_var){
                 if(d->alias_idx){
                     int av=d->alias_idx[elem];
@@ -6546,6 +6578,11 @@ static void fz_solve_ctx_init(FZSolveCtx *ctx,const FZModel *m,FZSolution *sol)
    solutions; enumerating them used to print repeated output assignments. */
 static int fz_seen_output(FZSolveCtx *ctx,const double *x)
 {
+    /* An enumerated solution is printed as it is found, so the domain check
+       that guards the single-solution path has to happen here too: a lane that
+       leaves an output cell unassigned would otherwise print a model outside
+       its own declared domain. */
+    if(!fz_domains_ok_assign(ctx->m,x,ctx->sol->nvars)){fz_bad_solution=1;return 0;}
     size_t q=0;
     for(int d=0;d<ctx->m->ndecl;d++){
         FZDecl *decl=&ctx->m->decls[d];if(!decl->is_output)continue;
@@ -7373,6 +7410,70 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     return handled;
 }
 
+/* Every declared variable must satisfy its own domain before any verdict is
+   printed.  A lane that leaves a variable unassigned -- or assigns it from a
+   stale buffer -- would otherwise print a model that violates the model on
+   disk: a 2-D output array whose cells the CP lane never pinned printed 0 for
+   a `var 1..3` declaration, and the run still said SAT.  This is the cheapest
+   invariant that catches the whole class.  Output declarations only -- what is
+   not printed cannot contradict the answer. */
+int fz_domains_ok_assign(const FZModel*m,const double*x,int nvars)
+{
+    if(!m||!x)return 1;
+    for(int d=0;d<m->ndecl;d++){
+        const FZDecl*decl=&m->decls[d];
+        if(!decl->is_var||decl->is_alias)continue;
+        /* Only the printed surface can violate the model *as answered*: a
+           non-output variable is never shown, and the CP lane deliberately
+           leaves unreferenced ones alone. */
+        if(!decl->is_output)continue;
+        int cells=fz_decl_cells(decl);
+        if(decl->base_idx<0)continue;
+        if(decl->is_set){
+            /* membership columns are 0/1 and the printed set is their mask */
+            for(int e=0;e<cells;e++)for(int v=0;v<decl->vw;v++){
+                int vi=decl->base_idx+e*decl->vw+v;
+                if(vi<0||vi>=nvars)return 0;
+                if(decl->setmask&&!decl->setmask[v])continue;
+                double xv=x[vi];
+                if(!(xv>0.5)&&!(xv<0.5))return 0;   /* not 0/1 (NaN included) */
+            }
+            continue;
+        }
+        for(int e=0;e<cells;e++){
+            int vi=decl->base_idx+e;
+            if(vi<0||vi>=nvars)return 0;
+            double xv=x[vi];
+            if(!isfinite(xv))return 0;
+            if(decl->kind==FZ_K_FLOAT){
+                if(decl->has_lo&&xv<decl->lo[0]-1e-9)return 0;    /* TOLSHEET TOL-FZN-DOMCHK */
+                if(decl->has_hi&&xv>decl->hi[0]+1e-9)return 0;   /* TOLSHEET TOL-FZN-DOMCHK */
+                continue;
+            }
+            if(decl->kind==FZ_K_BOOL){
+                if(!(xv>0.5)&&!(xv<0.5))return 0;
+                continue;
+            }
+            double r=round(xv);
+            if(fabs(xv-r)>1e-9)return 0;   /* non-integral: TOLSHEET TOL-FZN-DOMCHK */
+            if(decl->has_lo&&r<decl->lo[0]-0.5)return 0;
+            if(decl->has_hi&&r>decl->hi[0]+0.5)return 0;
+            if(decl->nset>0){
+                int found=0;
+                for(int q=0;q<decl->nset;q++)if(decl->setvals[q]==(long)r){found=1;break;}
+                if(!found)return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+int fz_solution_domains_ok(const FZModel*m,const FZSolution*sol)
+{
+    if(!m||!sol)return 1;
+    return fz_domains_ok_assign(m,sol->x,sol->nvars);
+}
+
 /* One-line reason for a decline.  UNKNOWN used to arrive with nothing on
    stderr in several paths (an unencodable constraint, a set declaration, a
    lane that returned no verdict), which leaves the reader guessing whether the
@@ -7388,6 +7489,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     long node_limit_in = sol->node_limit;   /* input knob, preserved across memset */
     int all_sol_in = sol->all_solutions;
     fz_diag_count=0;
+    fz_bad_solution=0;
     memset(sol,0,sizeof(*sol));
     sol->node_limit = node_limit_in;
     sol->all_solutions = all_sol_in;

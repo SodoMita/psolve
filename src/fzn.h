@@ -201,6 +201,13 @@ void fz_solve(const FZModel *m, FZSolution *sol);
 /* 1 if the bridge already said why it declined; the CLI adds a generic reason
    otherwise, so UNKNOWN never arrives unexplained. */
 int fz_diagnosed(void);
+/* 1 if every declared variable satisfies its own domain (see fz_solution_
+   domains_ok): the driver refuses to print a verdict otherwise. */
+int fz_solution_domains_ok(const FZModel*m,const FZSolution*sol);
+int fz_domains_ok_assign(const FZModel*m,const double*x,int nvars);
+/* 1 if an enumerated (-a) solution was rejected because it violated a declared
+   domain: the driver turns the run into UNKNOWN instead of a complete set. */
+int fz_saw_bad_solution(void);
 void fz_solution_free(FZSolution *sol);
 
 void fz_model_free(FZModel *m);

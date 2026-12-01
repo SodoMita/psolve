@@ -314,6 +314,7 @@ hand-written input with deliberate sub-width perturbations observes it.
 | TOL-FZN-INTCONST | fzn.c:119, 2416, 2448 | 1e-12 | D | near-integer constant requirements; miss ⇒ parse/predicate declines (never rounds data into a model) |
 | TOL-FZN-BIGBOUND | fzn.c:657 (`FZ_BIG_BOUND`) | 1e9 | S | the ±sentinel box itself; may only ever be *hit-tested* (TOL-FZN-BIGHIT), never treated as a real bound by the verifier |
 | TOL-FZN-BIGHIT | fzn.c:658 (`FZ_BIG_HIT_TOL`), 896–899 | 1e-5 | D | big-M sentinel *hit* test ⇒ downgrade to UNKNOWN; may only ever downgrade |
+| TOL-FZN-DOMCHK | fzn.c (fz_domains_ok_assign) | 1e-9 | D | the declared-domain self-check on every printed answer; it can only turn a verdict into UNKNOWN, never invent or round a value |
 | TOL-FZN-OBJZERO | fzn.c:896 | 1e-14 | R | objective coefficient ≈0 skip in the sentinel scan |
 | TOL-FZN-LATTICE | fzn.c:748 | 1e-9 | D | fractional part ≈0/≈1 snapped to the lattice; non-uniform lattice ⇒ honest decline (comment at fzn.c:740-744 records the int_le_reif(0.6) regression) |
 | TOL-FZN-LATTICECAP | fzn.c:746, 752 | 1e15 | D | wild-magnitude coefficients ⇒ decline (no exact unit step exists) |

@@ -135,6 +135,22 @@ int main(int argc,char**argv)
     }
     psolve_frame_pop(&ef);
 
+    /* Never print a model that violates the model on disk: every declared
+       variable must satisfy its own domain, whatever lane answered. */
+    int said_domain = 0;
+    if (opt.all_solutions && fz_saw_bad_solution()) {
+        fprintf(stderr, "fznsolve: an enumerated solution violates a declared domain "
+                        "(a variable left unassigned or out of range): no complete enumeration\n");
+        sol.status = 2;
+        said_domain = 1;
+    }
+    if (!opt.all_solutions && sol.status == 0 && sol.x && m.nvars > 0 &&
+        !fz_solution_domains_ok(&m, &sol)) {
+        fprintf(stderr, "fznsolve: the assignment violates a declared domain "
+                        "(a variable left unassigned or out of range): no verdict\n");
+        sol.status = 2;
+        said_domain = 1;
+    }
     fz_print_solution(&m, &sol);
     if (m.solve_kind != 0 && (sol.status == 0 || sol.status == 5) && !opt.all_solutions)
         printf("%%%%mzn-stat: objective=%.15g\n", sol.obj);
@@ -171,7 +187,7 @@ int main(int argc,char**argv)
                 sol.nodes, opt.node_limit, opt.time_ms);
     /* UNKNOWN is a legitimate answer but never an unexplained one: if no lane,
        no reader and no limit said why, say that much. */
-    if ((sol.status == 2 || sol.status == 4) && !fz_diagnosed() && sol.status != 4)
+    if ((sol.status == 2 || sol.status == 4) && !fz_diagnosed() && !said_domain && sol.status != 4)
         fprintf(stderr, "fznsolve: no lane could certify a verdict for this model "
                         "(an unsupported form, or values outside the exact range): no verdict\n");
     if (opt.verbose && sol.status != 0)

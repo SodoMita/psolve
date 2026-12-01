@@ -640,6 +640,29 @@ def test_two_dimensional_arrays() -> None:
                     "constraint X2 = 3;\nsolve satisfy;\n")
     require("a = array2d(2..3, 5..6, [1, 1, 3, 1]);" in out,
             f"a 2-D view lost its index sets: {out}")
+    # `a[i, j]` -- the subscript shape MiniZinc writes for a 2-D declaration.
+    # It used to be unreadable, so the whole model answered UNKNOWN.
+    out = run_model("array [1..2, 1..2] of var 1..3: a :: output_array([1..2, 1..2]);\n"
+                    "constraint a[1, 1] = 2;\nconstraint a[2, 2] = 3;\nsolve satisfy;\n")
+    require("a = array2d(1..2, 1..2, [2, 1, 1, 3]);" in out,
+            f"a[1, 1] was not read: {out}")
+    out = run_model("array [2..3, 5..6] of var 1..3: a :: output_array([2..3, 5..6]);\n"
+                    "constraint a[2, 6] = 2;\nconstraint a[3, 5] = 3;\nsolve satisfy;\n")
+    require("a = array2d(2..3, 5..6, [1, 2, 3, 1]);" in out,
+            f"an offset 2-D subscript was mis-indexed: {out}")
+    out = run_model("array [1..2, 1..2] of var 1..3: a :: output_array([1..2, 1..2]);\n"
+                    "constraint int_lin_eq([1, 1], [a[1,1], a[2,2]], 5);\n"
+                    "constraint a[1, 1] = 2;\nsolve satisfy;\n")
+    require("a = array2d(1..2, 1..2, [2, 1, 1, 3]);" in out,
+            f"a linear row over 2-D subscripts: {out}")
+    out = run_model("array [1..2, 1..2] of int: p = array2d(1,2,1,2,[1,2,3,4]);\n"
+                    "var 1..4: x :: output_var;\n"
+                    "constraint x = p[2, 1];\nsolve satisfy;\n")
+    require("x = 3;" in out, f"a 2-D parameter subscript: {out}")
+    rc, out, err = run_model_full("array [1..2, 1..2] of var 1..3: a :: output_array([1..2, 1..2]);\n"
+                                  "constraint a[1, 3] = 2;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out and '"a[1, 3] = 2"' in err,
+            f"an out-of-range 2-D subscript was not declined by name: {out} {err!r}")
     # a 2-D parameter array still reads row-major
     out = run_model("array [1..2, 1..2] of int: p = array2d(1,2,1,2,[1,2,3,4]);\n"
                     "var 1..4: x :: output_var;\n"
@@ -667,6 +690,14 @@ def test_unknown_always_explains() -> None:
     require(err.strip() != "", f"the decline printed nothing on stderr: {out!r}")
     require("no verdict" in err, f"the decline was not reported as such: {err!r}")
     require("z = " not in out, f"a model no lane can certify printed a model: {out}")
+    # The declared-domain check that guards the printed answer must not turn a
+    # refutation into UNKNOWN, and must not swallow a valid enumeration: a `-a`
+    # run with no solutions means UNSATISFIABLE, not "no complete enumeration".
+    out = run_model("var 1..3: x :: output_var;\nconstraint x > 5;\nsolve satisfy;\n", "-a")
+    require("=====UNSATISFIABLE=====" in out, f"an infeasible -a run: {out}")
+    out = run_model("array [1..2] of var 1..2: a :: output_array([1..2]);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 4 and "==========" in out,
+            f"a valid -a enumeration was cut short: {out}")
     # ... and the specific paths keep their specific reason, exactly once.
     rc, out, err = run_model_full("var bool: b :: output_var;\nconstraint not b;\nsolve satisfy;\n")
     require(err.count("no verdict") == 1, f"the decline was reported twice: {err!r}")
