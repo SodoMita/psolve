@@ -3180,9 +3180,13 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         if(x.n==0){
             int inside=0;
             for(int k=0;k<K;k++)if(x.constant>=as[2*k].constant&&x.constant<=as[2*k+1].constant)inside=1;
-            Lin bad;memset(&bad,0,sizeof(bad));
-            if(!inside)bad.constant=-1.0;    /* infeasible but finite: 0 <= -1 */
-            b_put(b,'<',0.0,&bad);lin_free(&bad);
+            if(!inside){
+                /* 0 = 1: the constant is outside every interval.  (This used to
+                   write a row whose shifted right-hand side came out satisfiable,
+                   so `float_dom(5.0, [0.0,1.0])` answered SAT.) */
+                Lin bad;memset(&bad,0,sizeof(bad));
+                b_put(b,'=',1.0,&bad);lin_free(&bad);
+            }
             lin_free(&x);free_lins(as,nas);return 0;
         }
         Lin xs;memset(&xs,0,sizeof(xs));lin_into(&xs,&x,1.0);
@@ -5009,6 +5013,22 @@ reg_done:
                 nodes[nn++]=v;
             }
         }
+        /* A node with a non-zero balance that no arc touches cannot be
+           balanced: ortools' network flow pins net_flow(v) to balance[v] for
+           every node in the balance array, and with no incident arc that net
+           flow is 0.  Dropping the row (what this did) answered SAT to a model
+           whose own semantics is infeasible -- found by the cp-sat gate with
+           balances [-1,1,2,-2] over two arcs that only touch nodes 3 and 4. */
+        for(int q=0;q<nb;q++){
+            if(bv[q]==0)continue;
+            long v=base+q;int seen=0;
+            for(int t=0;t<nn;t++)if(nodes[t]==v){seen=1;break;}
+            if(!seen){
+                Lin bad;memset(&bad,0,sizeof(bad));
+                b_put(b,'=',1.0,&bad);lin_free(&bad);   /* 0 = 1: infeasible */
+                break;
+            }
+        }
         for(int q=0;q<nn;q++){
             long v=nodes[q];
             Lin R;memset(&R,0,sizeof(R));
@@ -5019,7 +5039,10 @@ reg_done:
             double bval=0.0;
             if(v>=base && v<base+nb) bval=(double)bv[v-base];
             R.constant-=bval;
-            if(R.n>0||bval!=0.0) b_put(b,'=',0.0,&R);
+            /* Emit whenever the row is not trivially 0 = 0: with constant
+               flows R.n is 0 while R.constant is the net flow, and dropping
+               that row answered SAT to an unbalanced pinned model. */
+            if(R.n>0||R.constant!=0.0) b_put(b,'=',0.0,&R);
             lin_free(&R);
         }
         if(is_cost){

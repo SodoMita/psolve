@@ -534,6 +534,20 @@ else
   echo "fzn_cpsat_verify: SKIPPED (no fzn-cp-sat oracle at ${FZN_CP_SAT:-/home/user/mz/bin/fzn-cp-sat} and no ortools; set FZN_CP_SAT=ref after installing ortools)"
 fi
 
+# FlatZinc CONSTANT-FOLDING gate: the same generated instances with a random
+# subset of their variables pinned into constant declarations, checked against
+# brute force over the free domains with the generators' own semantics.  The
+# gates above always pass variables, so they never reach the `x.n == 0`
+# branches -- where three encoders used to answer SAT to a model whose own
+# semantics is false (float_dom with a constant outside every interval, and
+# network flow with an unbalanced node no arc touches or with constant flows).
+# Discriminating: on the pre-change binary it reports WRONG verdicts.
+if python3 -c "import ortools" 2>/dev/null || [ -x "${FZN_CP_SAT:-/home/user/mz/bin/fzn-cp-sat}" ]; then
+  python3 tools/fzn_const_verify.py 5 20261125 4 || { echo "fzn_const_verify: FAIL"; exit 1; }
+else
+  echo "fzn_const_verify: SKIPPED (needs ortools for tools/fzn_cpsat_verify.py generators)"
+fi
+
 # FlatZinc OUTPUT-layer round-trip (roadmap 6.7): re-parse every emitted
 # byte; each printed assignment must satisfy every constraint and stay in
 # its declared domain (int: exact Fractions; float: scaled 1e-6 LP

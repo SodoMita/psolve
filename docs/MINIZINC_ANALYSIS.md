@@ -1518,6 +1518,43 @@ subscript, and the out-of-range decline; `test_unknown_always_explains` pins
 that an infeasible `-a` run still says UNSATISFIABLE and that a valid `-a`
 enumeration is not swallowed by the new check.
 
+### 11.18 Constant arguments: three answers that were not the model on disk
+
+Every differential gate passed *variables* to a predicate, so none of them
+reached the `x.n == 0` branches -- the paths that fold a constant argument and
+decide the constraint on the spot.  Pinning a random subset of each generated
+instance's variables (`tools/fzn_const_verify.py`, checked against brute force
+over the free domains with the generators' own `check()`) reached them, and
+three encoders were answering SAT to a model whose own semantics is false:
+
+```
+float_dom(5.0, [0.0, 1.0]);                       # constant outside every interval
+before: x = 0; ----------                          # the "infeasible" row was
+after:  =====UNSATISFIABLE=====                    # written as 0 <= 1, satisfiable
+
+ortools_network_flow([3,4,4,3], [-1,1,2,-2], 1, f) # node 3 has balance 2 ...
+before: f = array1d(1..2, [2, 0]); ----------      # ... but no arc touches it, and
+after:  =====UNSATISFIABLE=====                    # rows were emitted per arc node
+
+ortools_network_flow([1,2,2,1,1,2,1,2], [0,0], 1, [1,3,2,1])   # constant flows
+before: ----------                                 # net(1) = 1+2+1-3 = 1 != 0, but
+after:  =====UNSATISFIABLE=====                    # the row was skipped for R.n == 0
+```
+
+Each is the same shape: a row that had become constant was written in a form
+that shifted to something satisfiable (`float_dom`), or was skipped because the
+guard asked only whether any *variable* survived (`R.n>0||bval!=0.0`).  The
+rule the encoders now follow: emit the row whenever it is not trivially `0 = 0`,
+and make a proven infeasibility an explicit `0 = 1` row (`b_put(b,'=',1.0,&z)`),
+which is what the more recent encoders already did.
+
+Pinned in `test_constant_arguments_are_decided`: the constant outside a
+`float_dom` union, a balance on a node no arc touches (and the same network with
+that balance moved onto a real node, which stays satisfiable), and constant
+flows that do and do not balance.  `tools/fzn_const_verify.py` runs 5 instances
+per family with 4 samples each in `test.sh`; on the pre-change binary it reports
+wrong verdicts.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

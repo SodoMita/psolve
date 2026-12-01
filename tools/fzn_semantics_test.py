@@ -516,6 +516,85 @@ def test_constant_arguments() -> None:
     require("2,1,4,3" in vals, f"two disjoint 2-cycles missing from -a: {sorted(vals)}")
 
 
+def test_constant_arguments_are_decided() -> None:
+    """A predicate whose arguments are constants must be decided, not dropped.
+
+    Three encoders used to answer SAT to a model whose own semantics is false,
+    each because a row that had become constant was written in a way that
+    shifted to a satisfiable one or was skipped entirely:
+
+    * float_dom(5.0, [0.0, 1.0]) -- the "infeasible" row came out satisfiable;
+    * ortools_network_flow with a balance on a node no arc touches -- the row
+      for that node was never emitted;
+    * ortools_network_flow with constant flows -- the balance row had no
+      variables left and was skipped, though its constant net flow was non-zero.
+
+    Found by tools/fzn_const_verify.py, which pins a random subset of every
+    generated instance's variables; nothing else in the suite reached these
+    branches, because the differential gates always pass variables.
+    """
+    # float_dom: a constant outside every interval is infeasible.
+    out = run_model("""var 0.0..1.0: x :: output_var;
+constraint float_dom(5.0, [0.0, 1.0]);
+solve satisfy;
+""")
+    require("=====UNSATISFIABLE=====" in out and "x =" not in out,
+            f"float_dom(5.0, [0.0, 1.0]) must be UNSATISFIABLE:\n{out}")
+    out = run_model("""var 0.0..1.0: x :: output_var;
+constraint float_dom(0.5, [0.0, 1.0]);
+solve satisfy;
+""")
+    require("x =" in out and "UNSATISFIABLE" not in out,
+            f"float_dom(0.5, [0.0, 1.0]) must be satisfiable:\n{out}")
+    # ... and a constant in the second interval of a union is still inside.
+    out = run_model("""var 0.0..1.0: x :: output_var;
+constraint float_dom(x, [0.0, 0.25, 0.75, 1.0]);
+constraint x = 0.5;
+solve satisfy;
+""")
+    require("=====UNSATISFIABLE=====" in out,
+            f"x = 0.5 is not in [0,0.25] u [0.75,1]:\n{out}")
+
+    # network flow: node 3 carries balance 2 but no arc touches it.
+    out = run_model("""array[1..4] of int: arc = [3,4,4,3];
+array[1..4] of int: bal = [-1,1,2,-2];
+array[1..2] of var 0..3: f :: output_array([1..2]);
+constraint ortools_network_flow(arc, bal, 1, f);
+solve satisfy;
+""")
+    require("=====UNSATISFIABLE=====" in out and "f =" not in out,
+            f"an unbalanced node with no arc must be UNSATISFIABLE:\n{out}")
+    # ... the same network with a balance only on the two nodes the arcs touch
+    # is satisfiable, so the row is not simply "always unsat".
+    out = run_model("""array[1..4] of int: arc = [3,4,4,3];
+array[1..4] of int: bal = [0,0,2,-2];
+array[1..2] of var 0..3: f :: output_array([1..2]);
+constraint ortools_network_flow(arc, bal, 1, f);
+solve satisfy;
+""")
+    require("f =" in out and "UNSATISFIABLE" not in out,
+            f"a balanced network must be satisfiable:\n{out}")
+
+    # constant flows that do not balance: net(1) = 1+2+1-3 = 1, and both
+    # balances are 0.
+    out = run_model("""array[1..8] of int: arc = [1,2,2,1,1,2,1,2];
+array[1..2] of int: bal = [0,0];
+array[1..4] of int: f = [1,3,2,1];
+constraint ortools_network_flow(arc, bal, 1, f);
+solve satisfy;
+""")
+    require("=====UNSATISFIABLE=====" in out,
+            f"constant flows that do not balance must be UNSATISFIABLE:\n{out}")
+    out = run_model("""array[1..8] of int: arc = [1,2,2,1,1,2,1,2];
+array[1..2] of int: bal = [0,0];
+array[1..4] of int: f = [1,3,2,0];
+constraint ortools_network_flow(arc, bal, 1, f);
+solve satisfy;
+""")
+    require("----------" in out and "UNSATISFIABLE" not in out,
+            f"constant flows that do balance must be satisfiable:\n{out}")
+
+
 def test_declaration_indices_and_honest_unknown() -> None:
     out = run_model(
         """
@@ -2098,6 +2177,7 @@ def main() -> int:
         test_circuit()
         test_set_membership_constants()
         test_constant_arguments()
+        test_constant_arguments_are_decided()
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
         test_set_array_elements()
