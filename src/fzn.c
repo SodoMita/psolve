@@ -1065,10 +1065,13 @@ int fz_read(const char*path,FZModel*m)
                         int ai=ti+1; long alo,ahi;
                         if(ai+2<nt && tok_int_value(m,&toks[ai],&alo)==0 &&
                            toks[ai+1].kind==TK_SYM&&strcmp(toks[ai+1].text,"..")==0 &&
-                           tok_int_value(m,&toks[ai+2],&ahi)==0 && ahi>=alo &&
+                           tok_int_value(m,&toks[ai+2],&ahi)==0 && ahi>=alo-1 &&
                            ahi-alo+1<=2147483647L){
+                            /* ahi==alo-1 is the empty array `[1..0]`, which is
+                               legal FlatZinc (MiniZinc emits it for an empty
+                               index set) and must keep n = 0. */
                             d->index_lo=(int)alo;
-                            d->n=(int)(ahi-alo+1);
+                            d->n=(int)(ahi-alo+1);d->n_set=1;
                             ti=ai+3;              /* past `[ lo .. hi` */
                         }
                     }
@@ -1225,7 +1228,7 @@ int fz_read(const char*path,FZModel*m)
                         int nel;
                         if(is2d){
                             if(d->n>0&&d->n2>0&&(d->n!=c1||d->n2!=c2)){psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;}
-                            d->index_lo=(int)a1;d->n=(int)c1;
+                            d->index_lo=(int)a1;d->n=(int)c1;d->n_set=1;
                             d->index_lo2=(int)a2;d->n2=(int)c2;
                             nel=c1*c2;
                         } else {
@@ -1254,11 +1257,16 @@ int fz_read(const char*path,FZModel*m)
                     psolve_free(rhs);ti=(j<nt?j+1:j);
                     continue;
                 }
-                /* A declaration without an initializer owns one scalar or
-                   the complete declared array extent.  The old reader reset
-                   arrays to one element here, which made float/int arrays
-                   silently lose all but their first variable. */
-                if(!d->is_array||d->n<=0)d->n=1;
+                /* A declaration without an initializer owns one scalar or the
+                   complete declared array extent.  The old reader reset arrays
+                   to one element here, which made float/int arrays silently
+                   lose all but their first variable.  An extent that was
+                   written out keeps its size even when that size is zero:
+                   `array [1..0] of var 1..3` is an empty array, and answering
+                   it as a one-element array invents a decision variable that
+                   the model does not have. */
+                if(!d->is_array)d->n=1;
+                else if(!d->n_set)d->n=1;
                 if(is_var){
                     d->base_idx=m->nvars;
                     m->nvars+=d->n;
@@ -1294,6 +1302,15 @@ int fz_read(const char*path,FZModel*m)
         ti++;
     }
     free_toks(toks,nt);
+    /* Two declarations of one name: no verdict is defensible for whichever
+       one the constraint engine did not bind to. */
+    for(int i=0;i<m->ndecl&&!m->dup_decl;i++)
+        for(int k=i+1;k<m->ndecl;k++)
+            if(m->decls[i].name&&m->decls[k].name&&
+               strcmp(m->decls[i].name,m->decls[k].name)==0){
+                m->dup_decl=psolve_strdup(m->decls[i].name);
+                break;
+            }
     psolve_free(src);
     fz_parse_search(m);      /* names -> solver indices (needs every decl) */
     return 0;
@@ -6424,6 +6441,14 @@ static void fz_print_one_solution(const FZModel*m,const double*x,int nvars)
             }
             continue;
         }
+        if(decl->is_array&&decl->n==0){
+            /* An empty array is part of the answer too: print its empty extent
+               instead of dropping the declaration from the line-up (a model
+               that declares it and gets no line back is not answered as
+               written). */
+            printf("%s = array1d(%d..%d, []);\n",decl->name,decl->index_lo,decl->index_lo-1);
+            continue;
+        }
         double first;
         if(fz_decl_val_at(decl,x,nvars,0,&first)!=0)continue;
         if(decl->is_array){
@@ -7344,6 +7369,11 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     if(m->has_set_decl){fz_decline(sol,"a set-typed declaration is outside this bridge's representation");return;}
     /* A constraint item with no relation to rewrite (see FZModel.bad_constr):
        answering would be answering a model that is missing a constraint. */
+    if(m->dup_decl){
+        char why[320];
+        snprintf(why,sizeof why,"the name \"%s\" is declared more than once",m->dup_decl);
+        fz_decline(sol,why);return;
+    }
     if(m->bad_constr){
         fprintf(stderr,"flatzinc: constraint item \"%s\" is not a form this reader represents "
                        "(a bare boolean formula): no verdict\n",m->bad_constr);
@@ -7731,6 +7761,7 @@ void fz_model_free(FZModel*m){
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
     psolve_free(m->search_ann);m->search_ann=NULL;
     psolve_free(m->bad_constr);m->bad_constr=NULL;
+    psolve_free(m->dup_decl);m->dup_decl=NULL;
     psolve_free(m->search.prio);m->search.prio=NULL;m->search.nprio=0;
     psolve_free(m->objective_bad);m->objective_bad=NULL;
     memset(m,0,sizeof(*m));

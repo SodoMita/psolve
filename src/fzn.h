@@ -37,6 +37,7 @@ typedef struct {
     int   is_var;      /* 1 = decision variable, 0 = parameter */
     int   is_array;    /* 1 = array decl */
     int   n;           /* number of elements (array) or 1 (scalar) */
+    int   n_set;       /* the extent was written out: n = 0 is then an empty array */
     int   index_lo;    /* FlatZinc lower array index (1 for scalars/default arrays) */
     int   index_lo2;   /* second dimension's lower index (2-D arrays), 1 if unused */
     int   n2;          /* second dimension's extent (2-D arrays), 0 if unused */
@@ -138,6 +139,11 @@ typedef struct {
        branch and be dropped silently, so the model answered was the model minus
        that item.  fz_solve declines with the item quoted instead. */
     char *bad_constr;
+    /* A name declared twice (`var 1..3: x; var 1..9: x;`).  find_decl() binds
+       constraints to the first declaration and the printer prints both, so the
+       run used to print two different values for one name.  FlatZinc forbids
+       it; fz_solve declines rather than pick one. */
+    char *dup_decl;
     char *search_ann;
     FZSearch search;               /* parsed form of search_ann (see above) */
     /* An objective the reader could not turn into a linear form (`x*x`, a name

@@ -1298,6 +1298,45 @@ of `a[1] = a[2]` that must print both points and the completion marker, and the
 three declines (`not b`, `b -> b`, a set equality) which must quote the item and
 print no model.  On the pre-change binary the first assertion fails.
 
+### 11.12 An empty array, and a name declared twice
+
+`array [1..0] of var 1..3: a;` is an empty array -- MiniZinc emits exactly this
+shape when an index set is empty.  The extent parser required `hi >= lo`, so the
+extent fell through to the default and the declaration was reset to **one
+element**: the answer invented a decision variable the model does not have.
+
+```
+array [1..0] of var 1..3: a :: output_array([1..0]); solve satisfy;
+before: a = array1d(1..1, [1]);
+after:  a = array1d(1..0, []);
+```
+
+Keeping `n = 0` was only half of it: the printer skipped any declaration whose
+first element could not be read, so an empty
+`:: output_array` disappeared from the answer entirely (and a file with an empty
+array *and* a normal one printed only the normal one).  Both are fixed -- the
+extent accepts `hi == lo-1`, and the printer emits the empty extent instead of
+dropping the name.  A subscript into the empty array (`constraint a[1] = 2;`)
+declines naming the item, and `all_different_int` over an empty array is
+trivially true.
+
+Two declarations of one name used to be silently answered as two variables:
+`var 1..3: x; var 1..9: x; constraint x = 2;` printed `x = 2; x = 1;` -- one
+name with two values, because `find_decl()` bound the constraint to the first
+declaration while the printer printed both.  FlatZinc forbids redeclaration, so
+the reader records it (`FZModel.dup_decl`) and the run declines:
+
+```
+flatzinc: the name "x" is declared more than once: no verdict
+```
+
+Pinned in `tools/fzn_semantics_test.py::test_empty_array_declaration`: the empty
+extent and the empty extent next to a normal array, the single-point `-a`
+enumeration, `all_different_int` over no variables, a three-element array as a
+regression guard, an out-of-range subscript into the empty array, and the
+duplicate declaration (which must print no model at all).  On the pre-change
+binary the first assertion fails.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

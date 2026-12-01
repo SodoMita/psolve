@@ -556,6 +556,49 @@ def test_declaration_indices_and_honest_unknown() -> None:
             f"synthetic +/-1e9 bound was reported as an optimum:\n{out}")
 
 
+def test_empty_array_declaration() -> None:
+    """`array [1..0]` is an empty array, not a one-element array.
+
+    The extent parser required `hi >= lo`, so `[1..0]` fell through and the
+    declaration was reset to one element: the answer invented a decision
+    variable the model does not have and printed `array1d(1..1, [1])` for a
+    declaration of size zero.  MiniZinc emits exactly this shape for an empty
+    index set.  The printed answer must carry the empty extent (and the
+    declaration must not vanish from the line-up either, which is what happened
+    once n = 0 was kept).
+
+    And two declarations of one name have no defensible answer at all: the
+    constraint engine bound to the first while the printer printed both, so one
+    run printed `x = 2; x = 1;`.
+    """
+    out = run_model("array [1..0] of var 1..3: a :: output_array([1..0]);\nsolve satisfy;\n")
+    require("a = array1d(1..0, []);" in out, f"an empty array was resized: {out}")
+    require("1..1" not in out, f"an empty array kept a phantom element: {out}")
+    out = run_model("array [1..0] of var 1..3: a :: output_array([1..0]);\n"
+                    "array [1..2] of var 1..3: b :: output_array([1..2]);\n"
+                    "constraint b[1] = 3;\nsolve satisfy;\n")
+    require("a = array1d(1..0, []);" in out and "b = array1d(1..2, [3, 1]);" in out,
+            f"an empty array dropped out of the answer: {out}")
+    out = run_model("array [1..0] of var 1..3: a :: output_array([1..0]);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 1 and "==========" in out,
+            f"an empty array enumerated more than one point: {out}")
+    out = run_model("array [1..0] of var 1..3: a :: output_array([1..0]);\n"
+                    "constraint all_different_int(a);\nsolve satisfy;\n")
+    require("a = array1d(1..0, []);" in out, f"all_different over no variables: {out}")
+    out = run_model("array [1..3] of var 1..3: a :: output_array([1..3]);\n"
+                    "constraint a[1] = 2;\nsolve satisfy;\n")
+    require("a = array1d(1..3, [2, 1, 1]);" in out, f"a three-element array changed: {out}")
+    rc, out, err = run_model_full("array [1..0] of var 1..3: a :: output_array([1..0]);\n"
+                                  "constraint a[1] = 2;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"a[1] of an empty array was answered: {out}")
+    require('"a[1] = 2"' in err, f"the out-of-range subscript was not named: {err!r}")
+    rc, out, err = run_model_full("var 1..3: x :: output_var;\nvar 1..9: x :: output_var;\n"
+                                  "constraint x = 2;\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"a duplicate declaration was answered: {out}")
+    require('"x" is declared more than once' in err, f"the duplicate was not named: {err!r}")
+    require("x = " not in out, f"one name was printed with two values: {out}")
+
+
 def test_all_solutions_and_extended_constraints() -> None:
     # 1. -a satisfaction: enumerate all solutions
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
@@ -1863,6 +1906,7 @@ def main() -> int:
         test_set_membership_constants()
         test_constant_arguments()
         test_declaration_indices_and_honest_unknown()
+        test_empty_array_declaration()
         test_all_solutions_and_extended_constraints()
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()
