@@ -1657,6 +1657,40 @@ def test_bare_relation_constraint_items() -> None:
                     "constraint a[1] = a[2];\nsolve satisfy;\n", "-a")
     require(out.count("----------") == 2, f"relation enumeration: {out}")
     require("==========" in out, f"relation enumeration is marked incomplete: {out}")
+    # The rewrite must be *equivalent* to the predicate form, not merely
+    # accepted: 30 seeded models are written twice -- once as bare relations
+    # (parenthesised, or with a coefficient product) and once as the predicate
+    # the reader should produce -- and the two runs must agree exactly.
+    rng = random.Random(20261125)
+    ops = {"=": "int_eq", "!=": "int_ne", "<": "int_lt", "<=": "int_le",
+           ">": "int_gt", ">=": "int_ge"}
+    for _ in range(30):
+        n = rng.randint(1, 3)
+        names = ["x%d" % k for k in range(n)]
+        decls = ["var 1..4: %s :: output_var;" % nm for nm in names]
+        rel, pred = [], []
+        for _ in range(rng.randint(1, 3)):
+            a = rng.choice(names + ["1", "2", "3", "4"])
+            b = rng.choice(names + ["1", "2", "3", "4"])
+            op = rng.choice(list(ops))
+            if rng.random() < 0.3 and a[0] == "x":
+                lhs = "%d * %s" % (rng.randint(1, 2), a)
+                expr = "(%s)" % lhs if rng.random() < 0.5 else lhs
+                pred.append("constraint %s(%s, %s);" % (ops[op], lhs, b))
+            else:
+                expr = a
+                pred.append("constraint %s(%s, %s);" % (ops[op], a, b))
+            form = "%s %s %s" % (expr, op, b)
+            if rng.random() < 0.4:
+                form = "(%s)" % form
+            rel.append("constraint %s;" % form)
+        rel_text = "\n".join(decls + rel + ["solve satisfy;"]) + "\n"
+        pred_text = "\n".join(decls + pred + ["solve satisfy;"]) + "\n"
+        _, out_rel, _ = run_model_full(rel_text)
+        _, out_pred, _ = run_model_full(pred_text)
+        require(out_rel == out_pred,
+                f"a relation item was not rewritten faithfully:\n{rel_text}"
+                f"relation form: {out_rel!r}\npredicate form: {out_pred!r}")
     # No representable form: decline with the item quoted, print no model.
     rc, out, err = run_model_full("var bool: b :: output_var;\nconstraint not b;\nsolve satisfy;\n")
     require(rc == 0 and "=====UNKNOWN=====" in out, f"`not b` was answered: {out}")

@@ -1506,6 +1506,11 @@ rounds a value or invents one, and it is restricted to output declarations
 because a non-output variable is never printed.  Restoring the pinning bug in a
 scratch build reproduces the UNKNOWN, which is how the guard was verified.
 
+The rewrite itself is now pinned for *equivalence*, not just acceptance: 30
+seeded models are written twice, once as bare relations (parenthesised, or with
+a coefficient product on the left) and once as the predicate form the reader
+should produce, and the two runs must print byte-identical output.
+
 Pinned in `tools/fzn_semantics_test.py`: `test_two_dimensional_arrays` now also
 covers `a[1, 1]`, an offset `a[2, 6]`/`a[3, 5]` pair, a linear row over two
 subscripts (the model whose answer used to print `0`), a 2-D parameter
