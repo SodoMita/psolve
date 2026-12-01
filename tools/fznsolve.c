@@ -169,6 +169,11 @@ int main(int argc,char**argv)
     if (sol.status == 4)
         fprintf(stderr, "fznsolve: search truncated after %ld nodes (node limit %ld, time limit %ld ms): no proven verdict\n",
                 sol.nodes, opt.node_limit, opt.time_ms);
+    /* UNKNOWN is a legitimate answer but never an unexplained one: if no lane,
+       no reader and no limit said why, say that much. */
+    if ((sol.status == 2 || sol.status == 4) && !fz_diagnosed() && sol.status != 4)
+        fprintf(stderr, "fznsolve: no lane could certify a verdict for this model "
+                        "(an unsupported form, or values outside the exact range): no verdict\n");
     if (opt.verbose && sol.status != 0)
         fprintf(stderr, "fznsolve: status=%d nodes=%ld\n", sol.status, sol.nodes);
 done:

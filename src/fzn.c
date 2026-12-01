@@ -19,6 +19,12 @@
 typedef enum { TK_EOF, TK_IDENT, TK_INT, TK_FLOAT, TK_STRING, TK_SYM } TK;
 typedef struct { TK kind; char*text; long ival; double fval; size_t start,end; } Token;
 
+/* Every diagnostic the bridge emits goes through one counter, so the CLI can
+   tell whether an UNKNOWN already has a reason. */
+static int fz_diag_count=0;
+#define FZ_SAY(...) (fz_diag_count++, fprintf(stderr,__VA_ARGS__))
+int fz_diagnosed(void){ return fz_diag_count>0; }
+
 static int is_ident_ch(int c){ return isalnum(c)||c=='_'; }
 
 /* free a token array and the strdup'd text owned by each token */
@@ -71,7 +77,7 @@ static int lex(const char*src, Token**out,int*n)
                coefficient went unnoticed). */
             size_t ln=1,cl=1,j;
             for(j=0;j<i;j++){ if(src[j]=='\n'){ln++;cl=1;} else cl++; }
-            fprintf(stderr,"flatzinc: line %lu, column %lu: unexpected character '%c'%s\n",
+            FZ_SAY("flatzinc: line %lu, column %lu: unexpected character '%c'%s\n",
                     (unsigned long)ln,(unsigned long)cl,
                     isprint((unsigned char)c)?c:'?',
                     isprint((unsigned char)c)?"":" (non-printable)");
@@ -804,7 +810,7 @@ int fz_read(const char*path,FZModel*m)
 {
     if(!path||!m)return -1;
     memset(m,0,sizeof(*m));
-    FILE*f=fopen(path,"r");if(!f){fprintf(stderr,"cannot open %s\n",path);return -1;}
+    FILE*f=fopen(path,"r");if(!f){FZ_SAY("cannot open %s\n",path);return -1;}
     fseek(f,0,SEEK_END);long sz=ftell(f);fseek(f,0,SEEK_SET);
     if(sz<0){fclose(f);return -1;}   /* defensive: ftell failure (external audit F-4) */
     char*src=(char*)psolve_malloc((size_t)(sz+1));size_t rd=fread(src,1,(size_t)sz,f);src[rd]=0;fclose(f);
@@ -968,6 +974,7 @@ int fz_read(const char*path,FZModel*m)
                 continue;
             }
             if(is_kw(kw,"solve")){
+                m->nsolve++;
                 ti++;
                 /* Search annotations: `solve :: int_search(...) minimize ...;`.
                    They used to be skipped only by accident -- the branch below
@@ -1304,6 +1311,7 @@ int fz_read(const char*path,FZModel*m)
     free_toks(toks,nt);
     /* Two declarations of one name: no verdict is defensible for whichever
        one the constraint engine did not bind to. */
+    if(!m->nsolve)m->nsolve=1;   /* no solve item is read as `solve satisfy` */
     for(int i=0;i<m->ndecl&&!m->dup_decl;i++)
         for(int k=i+1;k<m->ndecl;k++)
             if(m->decls[i].name&&m->decls[k].name&&
@@ -7290,7 +7298,7 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         sol->status=0;                       /* the enumeration is exhaustive */
         sol->nodes=sat_decisions(sat);
         if(getenv("PSOLVE_SAT_TRACE"))
-            fprintf(stderr,"sat-cdcl %s clauses=%d vars=%d dec=%ld models=%d\n",
+            FZ_SAY("sat-cdcl %s clauses=%d vars=%d dec=%ld models=%d\n",
                     sol->num_solutions?"SAT":"UNSAT",cnf.ncl,m->nvars,
                     sat_decisions(sat),sol->num_solutions);
         sat_free(sat);
@@ -7338,7 +7346,7 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         handled=1;
     }
     if(handled&&getenv("PSOLVE_SAT_TRACE"))
-        fprintf(stderr,"sat-cdcl %s clauses=%d vars=%d dec=%ld\n",
+        FZ_SAY("sat-cdcl %s clauses=%d vars=%d dec=%ld\n",
                 verdict==1?"SAT":"UNSAT",cnf.ncl,m->nvars,sat_decisions(sat));
     sat_free(sat);
     satc_free(&cnf);
@@ -7350,7 +7358,7 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
    lane that returned no verdict), which leaves the reader guessing whether the
    model or the solver is at fault. */
 static void fz_decline(FZSolution*sol,const char*why){
-    fprintf(stderr,"flatzinc: %s: no verdict\n",why);
+    FZ_SAY("flatzinc: %s: no verdict\n",why);
     sol->status=2;
 }
 
@@ -7359,6 +7367,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     if(!sol)return;
     long node_limit_in = sol->node_limit;   /* input knob, preserved across memset */
     int all_sol_in = sol->all_solutions;
+    fz_diag_count=0;
     memset(sol,0,sizeof(*sol));
     sol->node_limit = node_limit_in;
     sol->all_solutions = all_sol_in;
@@ -7369,13 +7378,17 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     if(m->has_set_decl){fz_decline(sol,"a set-typed declaration is outside this bridge's representation");return;}
     /* A constraint item with no relation to rewrite (see FZModel.bad_constr):
        answering would be answering a model that is missing a constraint. */
+    if(m->nsolve>1){
+        fz_decline(sol,"more than one solve item: no single answer is defensible");
+        return;
+    }
     if(m->dup_decl){
         char why[320];
         snprintf(why,sizeof why,"the name \"%s\" is declared more than once",m->dup_decl);
         fz_decline(sol,why);return;
     }
     if(m->bad_constr){
-        fprintf(stderr,"flatzinc: constraint item \"%s\" is not a form this reader represents "
+        FZ_SAY("flatzinc: constraint item \"%s\" is not a form this reader represents "
                        "(a bare boolean formula): no verdict\n",m->bad_constr);
         sol->status=2;return;
     }
@@ -7383,7 +7396,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
        every lane starts from doubles, so the model has already been rounded and
        any verdict would be about a different model than the one on disk. */
     if(m->inexact_int){
-        fprintf(stderr,"flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
+        FZ_SAY("flatzinc: integer literal beyond 2^53 (exact-integer limit of the reader): no verdict\n");
         sol->status=2;return;
     }
     /* See FZModel.objective_bad: the model asks for an optimum of an expression
@@ -7393,7 +7406,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
     if(m->objective_bad){
         char buf[140];
         snprintf(buf,sizeof buf,"%.120s",m->objective_bad);
-        fprintf(stderr,"flatzinc: objective is not a linear expression (\"%s\"%s): no verdict\n",
+        FZ_SAY("flatzinc: objective is not a linear expression (\"%s\"%s): no verdict\n",
                 buf, strlen(m->objective_bad)>=120?"...":"");
         sol->status=2;return;
     }
@@ -7408,7 +7421,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
            it were the whole answer (the same rule satisfaction `-a` follows). */
         for(int d=0;d<m->ndecl;d++)
             if(m->decls[d].is_output&&m->decls[d].is_var&&m->decls[d].kind==FZ_K_FLOAT){
-                fprintf(stderr,"flatzinc: -a under an objective with a continuous output has infinitely many optima: no enumeration\n");
+                FZ_SAY("flatzinc: -a under an objective with a continuous output has infinitely many optima: no enumeration\n");
                 sol->status=2;return;
             }
         FZSolution probe; memset(&probe,0,sizeof probe);

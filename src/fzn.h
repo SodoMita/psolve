@@ -144,6 +144,7 @@ typedef struct {
        run used to print two different values for one name.  FlatZinc forbids
        it; fz_solve declines rather than pick one. */
     char *dup_decl;
+    int  nsolve;       /* solve items seen: more than one has no single answer */
     char *search_ann;
     FZSearch search;               /* parsed form of search_ann (see above) */
     /* An objective the reader could not turn into a linear form (`x*x`, a name
@@ -193,6 +194,9 @@ typedef struct {
 
 /* Build + solve the LP from the model.  Unhandled constraints -> UNKNOWN. */
 void fz_solve(const FZModel *m, FZSolution *sol);
+/* 1 if the bridge already said why it declined; the CLI adds a generic reason
+   otherwise, so UNKNOWN never arrives unexplained. */
+int fz_diagnosed(void);
 void fz_solution_free(FZSolution *sol);
 
 void fz_model_free(FZModel *m);

@@ -556,6 +556,30 @@ def test_declaration_indices_and_honest_unknown() -> None:
             f"synthetic +/-1e9 bound was reported as an optimum:\n{out}")
 
 
+def test_unknown_always_explains() -> None:
+    """Every UNKNOWN must carry a one-line reason on stderr.
+
+    An unexplained decline cannot be told apart from a hard model, and a silent
+    one is how "we do not support this" reads as "there is no answer".  A model
+    no lane can certify (a product of 1.5e9 by 1.5e9 exceeds the exact range)
+    used to answer UNKNOWN with an empty stderr.
+    """
+    source = ("var 1000000000..2000000000: x :: output_var;\n"
+              "var 1000000000..2000000000: y :: output_var;\n"
+              "var int: z :: output_var;\n"
+              "constraint int_times(x, y, z);\n"
+              "constraint x = 1500000000;\nconstraint y = 1500000000;\n"
+              "solve satisfy;\n")
+    rc, out, err = run_model_full(source)
+    require(rc == 0 and "=====UNKNOWN=====" in out, f"a huge product was answered: {out}")
+    require(err.strip() != "", f"the decline printed nothing on stderr: {out!r}")
+    require("no verdict" in err, f"the decline was not reported as such: {err!r}")
+    require("z = " not in out, f"a model no lane can certify printed a model: {out}")
+    # ... and the specific paths keep their specific reason, exactly once.
+    rc, out, err = run_model_full("var bool: b :: output_var;\nconstraint not b;\nsolve satisfy;\n")
+    require(err.count("no verdict") == 1, f"the decline was reported twice: {err!r}")
+
+
 def test_empty_array_declaration() -> None:
     """`array [1..0]` is an empty array, not a one-element array.
 
@@ -1907,6 +1931,7 @@ def main() -> int:
         test_constant_arguments()
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
+        test_unknown_always_explains()
         test_all_solutions_and_extended_constraints()
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()

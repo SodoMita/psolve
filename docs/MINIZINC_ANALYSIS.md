@@ -1337,6 +1337,38 @@ regression guard, an out-of-range subscript into the empty array, and the
 duplicate declaration (which must print no model at all).  On the pre-change
 binary the first assertion fails.
 
+### 11.13 UNKNOWN is never unexplained, and never two solve items
+
+The decline sweep above (11.11) covered the paths whose cause was known.  A
+model no lane can certify still reached the driver with an empty stderr:
+
+```
+var 1000000000..2000000000: x; var 1000000000..2000000000: y; var int: z;
+constraint int_times(x, y, z); constraint x = 1500000000; constraint y = 1500000000;
+solve satisfy;
+before: =====UNKNOWN=====            # nothing on stderr
+after:  fznsolve: no lane could certify a verdict for this model (an unsupported
+        form, or values outside the exact range): no verdict
+```
+
+The bridge now counts the diagnostics it emits (`fz_diagnosed()`), and the
+driver adds that one line when a status 2 arrives without any: a specific reason
+where one exists, exactly one line either way (a truncation notice from `-t`/`-n`
+is not doubled).
+
+Two solve items used to be answered as the last one -- `solve minimize x; solve
+maximize x;` printed the maximum -- which is an answer to one half of a
+contradictory model.  The reader counts them and the run declines:
+
+```
+flatzinc: more than one solve item: no single answer is defensible: no verdict
+```
+
+Pinned in `tools/fzn_semantics_test.py::test_unknown_always_explains`: the huge
+product must print UNKNOWN with a reason and no model, and the `not b` decline
+must report exactly one line (a reason, not a reason plus a generic parroting).
+The pre-change binary prints the first one with an empty stderr.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
