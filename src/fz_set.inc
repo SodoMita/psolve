@@ -154,6 +154,37 @@ static int fz_set_one(FZModel*m,const char*txt,FZSetEl*el,FZSetArr*own)
         psolve_free(tmp);
         return -1;
     }
+    /* `name[i]` -- one element of a declared set array.  MiniZinc writes
+       per-element set constraints this way (`set_card(s[i], k)`), and this
+       argument used to fall through to the literal parser and decline, so the
+       whole model answered UNKNOWN.  Only a constant subscript resolves here;
+       a variable index would need an element-over-sets encoding, which is
+       declined rather than approximated. */
+    {
+        const char*b=strchr(tmp,'[');
+        if(b&&b>tmp&&tmp[len-1]==']'){
+            char*nm=psolve_strndup(tmp,(size_t)(b-tmp));
+            char*endp=NULL;
+            long idxv=strtol(b+1,&endp,10);
+            int okidx=(endp&&*endp!='\0');
+            if(okidx)while(*endp==' '||*endp=='\t')endp++;
+            okidx=okidx&&endp&&*endp==']'&&endp[1]=='\0';
+            FZDecl*d=find_decl(m,nm);
+            psolve_free(nm);
+            if(d&&d->is_set&&d->is_array&&okidx){
+                long e=idxv-(long)d->index_lo;
+                if(e<0||e>=d->n){psolve_free(tmp);return -1;}
+                memset(el,0,sizeof(*el));
+                el->is_var=d->is_var;
+                el->vw=d->vw;el->lo=d->set_lo;
+                el->base=d->is_var?d->base_idx+(int)e*d->vw:-1;
+                el->pset=d->is_var?NULL:d->pset+(size_t)e*d->vw;
+                own->index_lo=(int)idxv;
+                psolve_free(tmp);
+                return 0;
+            }
+        }
+    }
     long lo=0,hi=0;int emp=0;
     if(fz_set_literal_bounds(tmp,&lo,&hi,&emp)!=0){psolve_free(tmp);return -1;}
     if(emp){lo=0;hi=-1;}

@@ -1412,6 +1412,33 @@ sixteen-point `-a` enumeration with its completion marker, an offset view that
 keeps `array2d(2..3, 5..6, ..)`, and a 2-D parameter element as a regression
 guard.
 
+### 11.15 A set-array element (`s[i]`) is a set argument
+
+The set layer resolves a set argument as a bare name -- a whole set, an array of
+sets -- or as a literal.  MiniZinc writes per-element set constraints as
+`set_card(s[i], k)`, and that text is not a bare name, so it fell through to the
+literal parser, failed, and took the whole model with it:
+
+```
+array [1..2] of var set of 1..3: s;
+constraint set_card(s[1], 2); constraint set_in(1, s[1]); constraint set_in(2, s[1]);
+constraint set_card(s[2], 0);
+before: =====UNKNOWN=====
+after:  s = array1d(1..2, [{1, 2}, {}]);
+```
+
+A constant subscript now resolves to that element's membership columns
+(`base + (i - index_lo)*vw`, with the parameter case offsetting into `pset`).  A
+*variable* index still declines -- walking the array would need an
+element-over-sets encoding -- and so does an out-of-range subscript, which names
+the constraint.  The whole-array forms (`set_card(s, 1)`) were never affected.
+
+Pinned in `tools/fzn_semantics_test.py::test_set_array_elements`: the pinned
+model above, the eight-point `-a` enumeration of a card-1 element with two free
+set cells and its completion marker, a parameter set array element, `set_union`
+over two elements, and the out-of-range decline.  On the pre-change binary the
+first one answers UNKNOWN.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

@@ -556,6 +556,52 @@ def test_declaration_indices_and_honest_unknown() -> None:
             f"synthetic +/-1e9 bound was reported as an optimum:\n{out}")
 
 
+def test_set_array_elements() -> None:
+    """`set_card(s[i], k)` -- one element of a declared set array.
+
+    The set-argument reader accepted a bare name (a whole set or an array of
+    sets) or a literal, so a subscripted element fell through to the literal
+    parser and the *whole model* answered UNKNOWN:
+
+        array [1..2] of var set of 1..3: s;
+        constraint set_card(s[1], 2); constraint set_in(1, s[1]);
+        before: =====UNKNOWN=====
+        after:  s = array1d(1..2, [{1, 2}, {}]);
+
+    MiniZinc writes per-element set constraints this way.  A constant subscript
+    resolves to that element's membership columns; a variable index would need
+    an element-over-sets encoding and still declines, as does an out-of-range
+    subscript.
+    """
+    out = run_model("array [1..2] of var set of 1..3: s :: output_array([1..2]);\n"
+                    "constraint set_card(s[1], 2);\n"
+                    "constraint set_in(1, s[1]);\nconstraint set_in(2, s[1]);\n"
+                    "constraint set_card(s[2], 0);\nsolve satisfy;\n")
+    require("s = array1d(1..2, [{1, 2}, {}]);" in out,
+            f"a set-array element was not read: {out}")
+    # the other elements stay free, so -a must enumerate all of them
+    out = run_model("array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+                    "constraint set_card(s[1], 1);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 8, f"set-array enumeration: {out.count('----------')} blocks")
+    require("==========" in out, f"the set enumeration is marked incomplete: {out}")
+    # a parameter set array with a constant subscript
+    out = run_model("array [1..2] of set of 1..3: P = [{1,2}, {3}];\n"
+                    "var 0..3: k :: output_var;\n"
+                    "constraint set_card(P[2], k);\nsolve satisfy;\n")
+    require("k = 1;" in out, f"a parameter set element was misread: {out}")
+    # the union of two elements is the union of their memberships
+    out = run_model("array [1..2] of var set of 1..3: s :: output_array([1..2]);\n"
+                    "var set of 1..3: u :: output_var;\n"
+                    "constraint set_union(s[1], s[2], u);\n"
+                    "constraint set_in(1, s[1]);\nconstraint set_in(2, s[2]);\n"
+                    "constraint set_card(s, 1);\nsolve satisfy;\n")
+    require("u = {1, 2};" in out, f"set_union over elements: {out}")
+    rc, out, err = run_model_full("array [1..2] of var set of 1..3: s :: output_array([1..2]);\n"
+                                  "constraint set_card(s[3], 2);\nsolve satisfy;\n")
+    require(rc == 0 and "=====UNKNOWN=====" in out and "set_card" in err,
+            f"an out-of-range set subscript was not declined by name: {out} {err!r}")
+
+
 def test_two_dimensional_arrays() -> None:
     """A 2-D var declaration owns n*n2 variables, row-major.
 
@@ -1977,6 +2023,7 @@ def main() -> int:
         test_constant_arguments()
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
+        test_set_array_elements()
         test_two_dimensional_arrays()
         test_unknown_always_explains()
         test_all_solutions_and_extended_constraints()
