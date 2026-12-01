@@ -547,6 +547,15 @@ fi
 # seeds plus a 1.5k ASan/UBSan/LSan sweep).  Hard gate: rc matters.
 python3 tools/fzn_output_check.py 2000 20260815 8 || { echo "fzn_output_check: FAIL"; exit 1; }
 
+# `-a` under an objective enumerates every OPTIMAL solution (two-phase: prove z*,
+# then re-solve with the objective pinned and enumerate).  Eleven hand-written
+# models whose encodings introduce auxiliaries -- element selectors (int and
+# var), reification, table supports, set-domain membership, bool2int,
+# cumulative/disjunctive literals, linear ties, and an infeasible model -- each
+# compared against its own brute force (projective equality on the optimal set).
+# Discriminating: on the pre-change binary 8/11 cases fail.
+python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; }
+
 # orbit_len global (procstates 16-bit automaton, docs/PROCSTATES.md):
 # 8 pins (incl. honest-decline on oversized index tables), the real
 # 65536-state instance re-checked state-by-state against the independent

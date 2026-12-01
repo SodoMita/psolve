@@ -1177,7 +1177,13 @@ vertex:
 flatzinc: -a under an objective with a continuous output has infinitely many optima: no enumeration
 ```
 
-Pinned in `tools/fzn_semantics_test.py::test_solve_annotations`.
+Pinned in `tools/fzn_semantics_test.py::test_solve_annotations`, and gated in
+`tools/fzn_allopt_verify.py`: eleven hand-written models whose encodings
+introduce auxiliaries (int and var element selectors, reification, table
+supports, set membership, `bool2int`, cumulative/disjunctive literals, linear
+ties, and an infeasible model), each compared against its own brute force for
+projective equality on the optimal set.  On the pre-change binary 8 of the 11
+fail.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
