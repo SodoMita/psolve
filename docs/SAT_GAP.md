@@ -322,5 +322,10 @@ In the order that pays:
    to it without going through FlatZinc.
 6. **Node-cap policy for the other two lanes** (§11.2): run to a `-t` limit and
    say `UNKNOWN` because of time, not because of an invisible 2·10⁵-node cap.
+   The deadline half of this is done (2026-11-25): the CDCL lane polls
+   `psolve_stop()` every 256 conflicts and returns 2 ("stopped") instead of
+   running past the deadline, and the CP search polls per node with a distinct
+   `-2` code; both surface as status 4 / UNKNOWN with the limit named.  What
+   remains is a *node* cap for those lanes, chosen rather than inherited.
 7. Parallel portfolio (lowest priority in this codebase: no threading anywhere
    else yet).

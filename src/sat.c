@@ -729,6 +729,14 @@ int sat_solve(SatSolver *s)
     int restart_idx = 1;
 
     for (;;) {
+        /* An external budget (the CLI's -t arms one) must bound this lane too:
+           a pigeonhole instance that outruns the deadline used to run until
+           something outside killed the process, ignoring -t entirely.  Checked
+           every 256 conflicts, the same cadence as the LP solver's stop polls. */
+        if ((s->conflicts & 255) == 0 && psolve_stop()) {
+            psolve_free(learnt);
+            return 2;                       /* stopped: neither SAT nor UNSAT */
+        }
         int confl = sat_propagate(s);
         if (confl >= 0) {
             s->conflicts++;

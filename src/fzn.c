@@ -7128,6 +7128,15 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         }
         psolve_free(block);
         fz_solve_ctx_free(&dctx);
+        if(r==2){
+            /* The budget stopped the enumeration part-way: no closing
+               ==========, and the model is not UNSAT either. */
+            sol->status=2;
+            sol->nodes=sat_decisions(sat);
+            sat_free(sat);
+            satc_free(&cnf);
+            return 1;
+        }
         if(!verified){
             /* A model this bridge cannot re-check means the enumeration is not
                certifiable.  Declining to the CP lane would print the survivors
@@ -7151,6 +7160,14 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     }
 
     int verdict=cnf.unsat?0:sat_solve(sat);
+    if(verdict==2){
+        /* the deadline stopped CDCL: report the limit, not a verdict */
+        sol->status=4;
+        sol->nodes=sat_decisions(sat);
+        sat_free(sat);
+        satc_free(&cnf);
+        return 1;
+    }
     if(verdict==1){
         /* Never print a model this bridge has not re-checked itself: the
            witness is validated against the clause set built above, and any

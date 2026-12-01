@@ -1137,6 +1137,23 @@ fznsolve: search truncated after 1 nodes (node limit 1, time limit 0 ms): no pro
 
 Pinned in `test_solve_annotations` (a `-n 1` run of an integer program).
 
+The deadline had a worse version of the same problem: `-t` only reached the
+lanes that poll `psolve_stop()` (the LP/MIP core and the CSP fallback).  On the
+CDCL lane it did nothing at all -- pigeonhole 11/10 ran until something outside
+the process killed it -- and the CP search noticed it only when it fell through
+to another lane, 20-100x later than asked.  Both now poll:
+
+* `sat_solve` returns **2** ("stopped", distinct from SAT and UNSAT, because a
+  stopped run proves nothing) every 256 conflicts, and the bridge reports it as
+  status 4 -- a limit, never a refutation.  A `-a` enumeration stopped this way
+  prints no `==========`, since the set it printed is not the whole set;
+* the CP search returns a distinct `-2` code (so the existing node-cap
+  semantics are untouched) and the caller reports status 4.
+
+PHP(11,10) under `-t 200` now stops at ~0.2 s with `=====UNKNOWN=====`; the same
+model under `-t 500` on the CP-heavy reading stopped at 0.5 s where it used to
+run 50 s.  Pinned in `test_solve_annotations` with the pigeonhole instance.
+
 ### 11.9 An unreadable objective used to be answered as `satisfy`
 
 `parse_lin` is what turns the objective text of a solve item into columns and

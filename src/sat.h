@@ -36,7 +36,10 @@ SatSolver *sat_new(int nvars);
  * makes the instance immediately unsatisfiable. */
 void sat_add_clause(SatSolver *s, const int *lits, int n);
 
-/* Solve.  Returns 1 for satisfiable, 0 for unsatisfiable. */
+/* Solve.  Returns 1 for satisfiable, 0 for unsatisfiable, and 2 when an
+ * external budget stopped it (psolve_stop() set, e.g. the CLI's -t deadline).
+ * A stopped run proves NOTHING: 2 is not UNSAT and must never be reported as
+ * one, nor as a complete enumeration. */
 int sat_solve(SatSolver *s);
 
 /* Value of variable `v` (0-based) in the model found by sat_solve(). */

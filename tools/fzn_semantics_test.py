@@ -14,6 +14,7 @@ import pathlib
 import random
 import re
 import subprocess
+import time
 import sys
 import tempfile
 
@@ -1663,6 +1664,39 @@ def test_solve_annotations() -> None:
                 f"a hint changed WHICH {n}-queens solutions are enumerated")
         require(res.stdout.splitlines()[0] != hinted.stdout.splitlines()[0],
                 f"the hint did not reorder the {n}-queens enumeration")
+
+    # `-t` must reach the non-LP lanes: a pigeonhole instance that outruns the
+    # deadline has to stop and say UNKNOWN.  Before the SAT lane polled
+    # psolve_stop() the flag did nothing there and the process ran until
+    # something outside killed it.
+    pigeons, holes = 11, 10
+    lines = ["var bool: x%d_%d :: output_var;" % (i, j)
+             for i in range(1, pigeons + 1) for j in range(1, holes + 1)]
+    lines += ["constraint bool_clause([%s], []);"
+              % ", ".join("x%d_%d" % (i, j) for j in range(1, holes + 1))
+              for i in range(1, pigeons + 1)]
+    for j in range(1, holes + 1):
+        for i in range(1, pigeons + 1):
+            for k in range(i + 1, pigeons + 1):
+                lines.append("constraint bool_clause([], [x%d_%d, x%d_%d]);"
+                             % (i, j, k, j))
+    lines.append("solve satisfy;")
+    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+        f.write("\n".join(lines) + "\n")
+        path = pathlib.Path(f.name)
+    try:
+        started = time.time()
+        r = subprocess.run([str(SOLVER), "-t", "200", str(path)], text=True,
+                           capture_output=True, timeout=120)
+        elapsed = time.time() - started
+    finally:
+        path.unlink(missing_ok=True)
+    require(r.returncode == 0, f"php -t 200: {r.stderr}")
+    require("=====UNKNOWN=====" in r.stdout,
+            f"the deadline did not stop the SAT lane: {r.stdout}")
+    require("search truncated" in r.stderr,
+            f"the deadline stop was not reported: {r.stderr!r}")
+    require(elapsed < 60, f"the deadline took {elapsed:.1f}s to fire")
 
     # A strategy this engine cannot express is reported, not silently accepted;
     # so is a variable list it cannot map (a subscripted name).

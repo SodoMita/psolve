@@ -4261,6 +4261,10 @@ static int cp_solve_rec(CP*cp,CPCR*cr,int nc,unsigned char*searchme,double*outx,
        a parent's counter into the child), so an instance-local count would
        report path depth instead of total explored nodes */
     (*nodectr)++;
+    /* An external budget must bound this lane too (the CLI's -t arms one).  A
+       distinct code is used so the existing node-cap semantics stay untouched:
+       -2 means "stopped by a budget", which the caller reports as a limit. */
+    if(psolve_stop()) return -2;
     if(*nodectr>(shop?CP_MAXNODES_SHOP:CP_MAXNODES)) return (all||opt)?4:-1;
     int pr=cp_propagate(cp,cr,nc);
     if(pr==1) return 0;
@@ -4362,6 +4366,7 @@ static int cp_solve_rec(CP*cp,CPCR*cr,int nc,unsigned char*searchme,double*outx,
         cp_assign(&br,best,vals[i]);
         int rr=cp_solve_rec(&br,cr,nc,searchme,outx,depth+1,all,on_solution,ud,opt,nodectr,suspect,shop);
         cp_free(&br);
+        if(rr==-2) return -2; /* budget stop: propagate, never reinterpret */
         if(rr==2) return 2;   /* single-mode solution found */
         if(rr==4) return 4;   /* all/opt-mode node limit: search incomplete */
         if(rr==-1) return -1; /* uncertifiable */
@@ -5754,7 +5759,11 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
     }
 
     int handled=1;
-    if(rr==2){
+    if(rr==-2){
+        /* the deadline stopped the search: no verdict, no solution */
+        sol->status=4; sol->nodes=cp_nodes;
+    }
+    else if(rr==2){
         sol->status=0; sol->nodes=cp_nodes;
         /* Honesty convention (mirrors the LP/MIP bridge): an undeclared
            `var int/float` (no explicit bounds) is treated as clamped to the
