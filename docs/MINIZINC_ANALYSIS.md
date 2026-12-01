@@ -1558,9 +1558,16 @@ which is what the more recent encoders already did.
 Pinned in `test_constant_arguments_are_decided`: the constant outside a
 `float_dom` union, a balance on a node no arc touches (and the same network with
 that balance moved onto a real node, which stays satisfiable), and constant
-flows that do and do not balance.  `tools/fzn_const_verify.py` runs 5 instances
-per family with 4 samples each in `test.sh`; on the pre-change binary it reports
-wrong verdicts.
+flows that do and do not balance.
+
+`tools/fzn_const_verify.py` runs 5 instances per family (4 pin samples plus a
+spread of fully-pinned assignments) in `test.sh`, and carries a hand-written
+table of 21 constant-only models whose verdicts come from the semantics above.
+The table is what makes the gate *discriminating*: the random generators alone
+reach these shapes only by luck — a balance on an untouched node or a zero
+balance with a non-zero constant flow needs a particular draw, which is why the
+three encoders were answered SAT for years without a red gate — while the table
+fails four cases on the pre-change binary.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

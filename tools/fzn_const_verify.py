@@ -92,15 +92,198 @@ def pin(text, name, value):
     return new if hit else None
 
 
+# Hand-written constant-only models with the verdict MiniZinc's semantics gives
+# them.  The generators above cannot reach these shapes on their own: a balance
+# on a node no arc touches, a zero balance with a non-zero constant flow, or a
+# float constant outside every interval each need a particular draw, which is
+# why the three encoders below were answered SAT for years without a red gate.
+CONST_CASES = [
+    ("float_dom_out", "constraint float_dom(5.0, [0.0, 1.0]);",
+     "UNSAT", "a constant outside every interval"),
+    ("float_dom_in", "constraint float_dom(0.5, [0.0, 1.0]);",
+     "SAT", "a constant inside the interval"),
+    ("float_dom_gap", "constraint float_dom(0.5, [0.0, 0.25, 0.75, 1.0]);",
+     "UNSAT", "a constant in the gap of a union"),
+    ("nf_untouched_node",
+     "array[1..4] of int: arc = [3,4,4,3];\n"
+     "array[1..4] of int: bal = [-1,1,2,-2];\n"
+     "array[1..2] of int: f = [2,0];\n"
+     "constraint ortools_network_flow(arc, bal, 1, f);",
+     "UNSAT", "node 3 has balance 2 and no arc touches it"),
+    ("nf_real_nodes",
+     "array[1..4] of int: arc = [3,4,4,3];\n"
+     "array[1..4] of int: bal = [0,0,2,-2];\n"
+     "array[1..2] of int: f = [2,0];\n"
+     "constraint ortools_network_flow(arc, bal, 1, f);",
+     "SAT", "the same flows once every balance sits on a real node"),
+    ("nf_const_unbalanced",
+     "array[1..2] of int: arc = [1,2];\n"
+     "array[1..2] of int: bal = [0,0];\n"
+     "array[1..1] of int: f = [1];\n"
+     "constraint ortools_network_flow(arc, bal, 1, f);",
+     "UNSAT", "a constant flow of 1 leaves node 1 with net 1 != 0"),
+    ("nf_const_balanced",
+     "array[1..2] of int: arc = [1,2];\n"
+     "array[1..2] of int: bal = [0,0];\n"
+     "array[1..1] of int: f = [0];\n"
+     "constraint ortools_network_flow(arc, bal, 1, f);",
+     "SAT", "the zero flow balances a zero balance"),
+    ("nf_cost_const_unbalanced",
+     "array[1..2] of int: arc = [1,2];\n"
+     "array[1..2] of int: bal = [1,-1];\n"
+     "array[1..1] of int: f = [0];\n"
+     "array[1..1] of int: w = [3];\n"
+     "constraint ortools_network_flow_cost(arc, bal, 1, f, w, 0);",
+     "UNSAT", "node 1 needs balance 1 but the only arc carries 0"),
+    ("lin_const_violated", "constraint int_lin_eq([1, 2], [1, 1], 5);",
+     "UNSAT", "1 + 2*1 = 3, not 5"),
+    ("alldiff_dup", "constraint all_different_int([1, 2, 1]);",
+     "UNSAT", "a repeated constant"),
+    ("table_absent",
+     "array[1..2] of int: t = [1,2,2,3];\n"
+     "constraint table_int([1, 1], t);",
+     "UNSAT", "(1,1) is not a row of the table"),
+    ("elem_oob",
+     "array[1..2] of int: a = [5, 6];\n"
+     "constraint array_int_element(0, a, 5);",
+     "UNSAT", "index 0 is outside 1..2"),
+    ("set_in_out", "constraint set_in(4, {1, 2});",
+     "UNSAT", "4 is not in the set"),
+    ("circuit_two_cycles",
+     "array[1..4] of int: x = [2,1,4,3];\n"
+     "constraint ortools_circuit(x, 1);",
+     "UNSAT", "two 2-cycles instead of one tour"),
+    ("circuit_one_cycle",
+     "array[1..4] of int: x = [2,3,4,1];\n"
+     "constraint ortools_circuit(x, 1);",
+     "SAT", "one 4-cycle"),
+    ("regular_rejected",
+     "array[1..2] of int: x = [1,1];\n"
+     "array[1..4] of int: d = [1,2,2,2];\n"
+     "constraint ortools_regular(x, 2, 2, d, 1, {2});",
+     "UNSAT", "1 -1-> 1 -1-> 1, and 1 is not accepting"),
+    ("regular_accepted",
+     "array[1..2] of int: x = [1,2];\n"
+     "array[1..4] of int: d = [1,2,2,2];\n"
+     "constraint ortools_regular(x, 2, 2, d, 1, {1, 2});",
+     "SAT", "1 -1-> 1 -2-> 2, and 2 is accepting"),
+    ("cumulative_over",
+     "array[1..2] of int: s = [0, 0];\n"
+     "array[1..2] of int: d = [2, 2];\n"
+     "array[1..2] of int: r = [3, 3];\n"
+     "constraint fzn_cumulative(s, d, r, 5);",
+     "UNSAT", "two tasks of resource 3 overlap a capacity of 5"),
+    ("diffn_overlap",
+     "array[1..2] of int: x = [0, 0];\n"
+     "array[1..2] of int: y = [0, 0];\n"
+     "array[1..2] of int: dx = [2, 2];\n"
+     "array[1..2] of int: dy = [2, 2];\n"
+     "constraint fzn_diffn(x, y, dx, dy);",
+     "UNSAT", "two identical rectangles"),
+    ("bool_clause_true", "constraint bool_clause([true], []);",
+     "SAT", "a true positive literal"),
+    ("bool_clause_false", "constraint bool_clause([false], [true]);",
+     "UNSAT", "false or not-true"),
+]
+
+
+def run_const_cases():
+    """The hand-written constant table above: verdict must match the semantics."""
+    ok = wrong = undecided = 0
+    for name, body, expected, why in CONST_CASES:
+        text = body + "\nsolve satisfy;\n"
+        st = gate.status_of(run(text))
+        if st == "UNKNOWN":
+            print(f"[{name}] declined: {why}")
+            undecided += 1
+        elif (st == "SAT") != (expected == "SAT"):
+            print(f"[{name}] WRONG: fznsolve says {st}, semantics says {expected} "
+                  f"({why})")
+            wrong += 1
+        else:
+            ok += 1
+    print(f"fzn_const_verify table: OK={ok} WRONG={wrong} UNKNOWN={undecided} "
+          f"({len(CONST_CASES)} constant-only models)")
+    return ok, wrong, undecided
+
+
+def check_pinned(inst, label, pinned_vals):
+    """Run `inst` with `pinned_vals` folded into declarations.
+
+    Returns ("ok"|"wrong"|"unknown", message).  The oracle is brute force over
+    the domains of the variables that are still free, using the generator's own
+    check(), so both the verdict and the printed solution set are compared.
+    """
+    text = inst.text
+    pinned = {}
+    for nm in sorted(pinned_vals):
+        new = pin(text, nm, pinned_vals[nm])
+        if new is None:
+            return "skip", ""
+        text, pinned[nm] = new, pinned_vals[nm]
+    free = [nm for nm in inst.names if nm not in pinned]
+    expected = set()
+    for combo in itertools.product(*[inst.domains[nm] for nm in free]):
+        asg = dict(pinned)
+        asg.update(dict(zip(free, combo)))
+        if inst.check(asg):
+            expected.add(inst.key(asg))
+    out = run(text, "-a")
+    st = gate.status_of(out)
+    if st == "UNKNOWN":
+        return "unknown", f"[{label}] pinned model stayed UNKNOWN " \
+                          f"({len(expected)} solutions expected)"
+    got = set()
+    for blk in gate.parse_blocks(out):
+        asg = dict(pinned)
+        asg.update(blk)
+        got.add(inst.key(asg))
+    exp_sat = len(expected) > 0
+    if (st == "SAT") != exp_sat:
+        return "wrong", (f"[{label}] WRONG verdict: fznsolve says {st}, brute force "
+                         f"says {'SAT' if exp_sat else 'UNSAT'} "
+                         f"(pinned {sorted(pinned)})")
+    if st == "SAT" and free and got != expected:
+        return "wrong", (f"[{label}] WRONG set: got {len(got)} expected "
+                         f"{len(expected)} (pinned {sorted(pinned)})")
+    return "ok", ""
+
+
+def systematic_pins(inst, limit):
+    """The first `limit` fully-pinned assignments, in a fixed order.
+
+    Small instances have few assignments, so enumerating a prefix of them
+    covers the constant case deterministically instead of by sampling; the
+    prefix is taken from the domain product so it is reproducible across runs.
+    """
+    total = 1
+    for nm in inst.names:
+        total *= len(inst.domains[nm])
+        if total > 100000:
+            return []
+    combos = list(itertools.product(*[inst.domains[nm] for nm in inst.names]))
+    # Spread the picks over the whole product rather than taking a prefix: the
+    # prefix is all-zero-ish, and a zero flow hides exactly the shape this gate
+    # exists for (a row that becomes constant, e.g. balance 0 with a non-zero
+    # net flow).  Both ends are always included.
+    if limit >= total:
+        picks = range(total)
+    else:
+        picks = sorted({int(round(i * (total - 1) / (limit - 1))) for i in range(limit)})
+    return [dict(zip(inst.names, combos[i])) for i in picks]
+
+
 def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 6
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 20261125
     samples = int(sys.argv[3]) if len(sys.argv) > 3 else 4
+    systematic = int(sys.argv[4]) if len(sys.argv) > 4 else 12
     rng = random.Random(seed)
     ok = wrong = unknown = skipped = 0
     for fam, gen in gate.GENERATORS.items():
         for k in range(n):
             inst = gen(rng)
+            cases = []
             for s in range(samples):
                 # pin each name with probability 1/2; s==0 pins everything,
                 # s==1 pins nothing, so both endpoints are always exercised.
@@ -110,52 +293,30 @@ def main():
                     fixed = set()
                 else:
                     fixed = {nm for nm in inst.names if rng.random() < 0.5}
-                text = inst.text
-                pinned = {}
-                for nm in sorted(fixed):
-                    val = rng.choice(inst.domains[nm])
-                    new = pin(text, nm, val)
-                    if new is None:
-                        text = None
-                        break
-                    text, pinned[nm] = new, val
-                if text is None:
-                    skipped += 1
-                    continue
-                free = [nm for nm in inst.names if nm not in pinned]
-                expected = set()
-                for combo in itertools.product(*[inst.domains[nm] for nm in free]):
-                    asg = dict(pinned)
-                    asg.update(dict(zip(free, combo)))
-                    if inst.check(asg):
-                        expected.add(inst.key(asg))
-                out = run(text, "-a")
-                st = gate.status_of(out)
-                if st == "UNKNOWN":
-                    print(f"[{fam}.{k}/{s}] pinned model stayed UNKNOWN "
-                          f"({len(expected)} solutions expected)")
+                cases.append((f"{k}/{s}",
+                              {nm: rng.choice(inst.domains[nm]) for nm in sorted(fixed)}))
+            # deterministic constant coverage on top of the samples
+            for j, asg in enumerate(systematic_pins(inst, systematic)):
+                cases.append((f"{k}/c{j}", asg))
+            for label, pinned_vals in cases:
+                status, msg = check_pinned(inst, f"{fam}.{label}", pinned_vals)
+                if status == "ok":
+                    ok += 1
+                elif status == "unknown":
+                    print(msg)
                     unknown += 1
-                    continue
-                got = set()
-                for blk in gate.parse_blocks(out):
-                    asg = dict(pinned)
-                    asg.update(blk)
-                    got.add(inst.key(asg))
-                exp_sat = len(expected) > 0
-                if (st == "SAT") != exp_sat:
-                    print(f"[{fam}.{k}/{s}] WRONG verdict: fznsolve says {st}, "
-                          f"brute force says {'SAT' if exp_sat else 'UNSAT'}"
-                          f" (pinned {sorted(pinned)})")
+                elif status == "wrong":
+                    print(msg)
                     wrong += 1
-                    continue
-                if st == "SAT" and free and got != expected:
-                    print(f"[{fam}.{k}/{s}] WRONG set: got {len(got)} "
-                          f"expected {len(expected)} (pinned {sorted(pinned)})")
-                    wrong += 1
-                    continue
-                ok += 1
+                else:
+                    skipped += 1
+    t_ok, t_wrong, t_unknown = run_const_cases()
+    ok += t_ok
+    wrong += t_wrong
+    unknown += t_unknown
     print(f"fzn_const_verify: OK={ok} WRONG={wrong} UNKNOWN={unknown} "
-          f"SKIPPED={skipped} (seed {seed}, N={n}, samples={samples})")
+          f"SKIPPED={skipped} (seed {seed}, N={n}, samples={samples}, "
+          f"systematic={systematic})")
     return 0 if wrong == 0 else 1
 
 
