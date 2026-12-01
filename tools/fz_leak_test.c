@@ -80,6 +80,16 @@ int main(void)
           "constraint int_le(x1, x2);\n"
           "var 9..4: oops;\n"
           "solve satisfy;\n", 1 },
+        /* well-formed set declarations: both buffers a set decl owns (the
+           universe mask and, for a parameter, the membership block) used to be
+           left behind by fz_model_free -- three bytes per `set of 1..3` */
+        { "var set of 1..3: s :: output_var;\n"
+          "constraint set_card(s, 2);\n"
+          "solve satisfy;\n", 0 },
+        { "set of 1..4: P = {1, 3};\n"
+          "var 1..4: x :: output_var;\n"
+          "constraint set_in(x, P);\n"
+          "solve satisfy;\n", 0 },
         /* well-formed control: must parse AND be freed cleanly */
         { "var 1..3: x :: output_var;\n"
           "constraint int_ge(x, 1);\n"
