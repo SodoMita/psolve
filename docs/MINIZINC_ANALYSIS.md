@@ -1108,10 +1108,11 @@ which solutions exist, so every enumeration gate still sees the same set.
 What is *not* applied is reported, not swallowed: an unsupported choice
 (`dom_w_deg`, `occurrence`, `split`, `restart_*`, ...), a variable list with
 subscripts (`[q[1], q[2]]`), a `seq_search` whose first element is not one of
-the understood searches, and -- this one matters -- a model that a
-specialised route answered without running the hinted search at all (the
-matching-based `all_different` fast path, the scheduling construction, or any
-non-CP lane):
+the understood searches, and -- this one matters -- a model that a specialised
+route answered without running the hinted search at all: the matching-based
+`all_different` fast path (a matching assigns every variable at once, so there is
+no branching order to steer -- the hint is reported rather than faked by
+re-ordering the matching), the scheduling construction, or any non-CP lane:
 
 ```
 fznsolve: search annotation not applied (unsupported strategy, or the answering lane has no decision strategies): int_search(q, input_order, indomain_max, complete)
