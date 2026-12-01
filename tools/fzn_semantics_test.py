@@ -556,6 +556,52 @@ def test_declaration_indices_and_honest_unknown() -> None:
             f"synthetic +/-1e9 bound was reported as an optimum:\n{out}")
 
 
+def test_two_dimensional_arrays() -> None:
+    """A 2-D var declaration owns n*n2 variables, row-major.
+
+    The reader added only the first dimension's extent to the variable count,
+    so `array [1..2, 1..2] of var 1..3: a` got two columns: the second row of
+    every `gecode_int_element2d` encoding indexed past the end of the solution
+    vector and a *satisfiable* model was answered UNSATISFIABLE --
+
+        array [1..2,1..2] of var 1..3: a;
+        constraint gecode_int_element2d(2,2,a,1..2,1..2,3);
+        constraint gecode_int_element2d(2,1,a,1..2,1..2,2);
+        before: =====UNSATISFIABLE=====
+        after:  a = array2d(1..2, 1..2, [1, 1, 2, 3]);
+
+    The printer also described the array as array1d with one extent, and the
+    unallocated cells printed the internal ±1e9 bound.  The answer is row-major
+    `array2d(l1..u1, l2..u2, [..])`, matching how MiniZinc writes it.
+    """
+    out = run_model("array [1..2, 1..2] of var 1..3: a :: output_array([1..2, 1..2]);\n"
+                    "constraint gecode_int_element2d(2, 2, a, 1..2, 1..2, 3);\n"
+                    "constraint gecode_int_element2d(2, 1, a, 1..2, 1..2, 2);\n"
+                    "solve satisfy;\n")
+    require("a = array2d(1..2, 1..2, [1, 1, 2, 3]);" in out,
+            f"a 2-D element model was answered {out!r}")
+    require("UNSATISFIABLE" not in out, f"a satisfiable 2-D model was refuted: {out}")
+    require("1000000000" not in out, f"an unallocated cell printed its bound: {out}")
+    # every cell is free: 2^4 points, all of them, with the completion marker
+    out = run_model("array [1..2, 1..2] of var 1..2: a :: output_array([1..2, 1..2]);\n"
+                    "solve satisfy;\n", "-a")
+    require(out.count("----------") == 16, f"2-D enumeration: {out.count('----------')} blocks")
+    require("==========" in out, f"2-D enumeration is marked incomplete: {out}")
+    # a declared index offset is preserved, and a view prints its shape
+    out = run_model("var 1..3: X0;\nvar 1..3: X1;\nvar 1..3: X2;\nvar 1..3: X3;\n"
+                    "array [2..3, 5..6] of var 1..3: a :: output_array([2..3, 5..6]) = "
+                    "array2d(2,3,5,6,[X0, X1, X2, X3]);\n"
+                    "constraint X2 = 3;\nsolve satisfy;\n")
+    require("a = array2d(2..3, 5..6, [1, 1, 3, 1]);" in out,
+            f"a 2-D view lost its index sets: {out}")
+    # a 2-D parameter array still reads row-major
+    out = run_model("array [1..2, 1..2] of int: p = array2d(1,2,1,2,[1,2,3,4]);\n"
+                    "var 1..4: x :: output_var;\n"
+                    "constraint gecode_int_element2d(2, 1, p, 1..2, 1..2, x);\n"
+                    "solve satisfy;\n")
+    require("x = 3;" in out, f"a 2-D parameter element changed: {out}")
+
+
 def test_unknown_always_explains() -> None:
     """Every UNKNOWN must carry a one-line reason on stderr.
 
@@ -1931,6 +1977,7 @@ def main() -> int:
         test_constant_arguments()
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
+        test_two_dimensional_arrays()
         test_unknown_always_explains()
         test_all_solutions_and_extended_constraints()
         test_cp_minmax_constant_operands()

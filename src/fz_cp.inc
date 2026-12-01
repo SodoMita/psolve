@@ -5653,7 +5653,7 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
     for(int d=0;d<m->ndecl;d++){
         FZDecl*decl=&m->decls[d];
         if(!decl->is_var||decl->base_idx<0||decl->is_alias) continue;
-        for(int e=0;e<decl->n;e++){
+        for(int e=0;e<fz_decl_cells(decl);e++){
             int v=decl->base_idx+e; if(v<0||v>=nv) continue;
             if(!searchme[v]){
                 /* still honor the empty-domain UNSAT contract: a var with
@@ -5783,7 +5783,7 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
             if(!decl->is_var||decl->base_idx<0||decl->is_alias) continue;
             if(decl->has_lo && decl->has_hi) continue;
             int bad=0;
-            for(int e=0;e<decl->n;e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
+            for(int e=0;e<fz_decl_cells(decl);e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
                 double val=sol->x[v];
                 if(val>FZ_BIG_BOUND-FZ_BIG_HIT_TOL || val< -FZ_BIG_BOUND+FZ_BIG_HIT_TOL){ bad=1; break; } }
             if(bad){ sol->status=2; break; }
@@ -5804,7 +5804,7 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
                 if(!decl->is_var||decl->base_idx<0||decl->is_alias) continue;
                 if(decl->has_lo && decl->has_hi) continue;
                 int bad=0;
-                for(int e=0;e<decl->n;e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
+                for(int e=0;e<fz_decl_cells(decl);e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
                     double val=sol->x[v];
                     if(val>FZ_BIG_BOUND-FZ_BIG_HIT_TOL || val< -FZ_BIG_BOUND+FZ_BIG_HIT_TOL){ bad=1; break; } }
                 if(bad){ sol->status=2; break; }
@@ -5843,7 +5843,7 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
                 if(!decl->is_var||decl->base_idx<0||decl->is_alias) continue;
                 if(decl->has_lo && decl->has_hi) continue;
                 int bad=0;
-                for(int e=0;e<decl->n;e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
+                for(int e=0;e<fz_decl_cells(decl);e++){ int v=decl->base_idx+e; if(v<0||v>=nv) continue;
                     double val=sol->x[v];
                     if(val>FZ_BIG_BOUND-FZ_BIG_HIT_TOL || val< -FZ_BIG_BOUND+FZ_BIG_HIT_TOL){ bad=1; break; } }
                 if(bad){ sol->status=2; break; }

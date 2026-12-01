@@ -1369,6 +1369,49 @@ product must print UNKNOWN with a reason and no model, and the `not b` decline
 must report exactly one line (a reason, not a reason plus a generic parroting).
 The pre-change binary prints the first one with an empty stderr.
 
+### 11.14 A 2-D declaration owns n*n2 variables (a false UNSAT)
+
+`array [1..2, 1..2] of var 1..3: a;` declares four cells.  The reader added
+**only the first dimension's extent** to the variable count:
+
+```c
+m->nvars += d->n;          /* 2, for a 2x2 array */
+```
+
+so the second row of every `gecode_int_element2d` encoding indexed past the end
+of the solution vector, and a satisfiable model came back refuted:
+
+```
+array [1..2,1..2] of var 1..3: a;
+constraint gecode_int_element2d(2,2,a,1..2,1..2,3);
+constraint gecode_int_element2d(2,1,a,1..2,1..2,2);
+before: =====UNSATISFIABLE=====
+after:  a = array2d(1..2, 1..2, [1, 1, 2, 3]);
+```
+
+A false UNSAT is the worst verdict this engine can print -- it denies solutions
+the model has.  The count is now `fz_decl_cells(d)` = `n * n2`, and every other
+place that walked a declaration element by element (`fz_decl_val_at`, the `-a`
+dedupe key, the MIP/CSP/CP domain building, the printed shape) walks the cells
+too, because the same mistake showed up three more ways:
+
+* the answer described the array as `array1d(1..2, [1, 3])` -- one extent, half
+  the cells;
+* the cells that were never allocated printed the internal `-1000000000` bound
+  as if it were a value;
+* `-a` deduped on the first two cells, so the four free cells of a 2x2 array over
+  1..2 would not have produced sixteen distinct output tuples.
+
+A 2-D array now prints the way MiniZinc writes it --
+`array2d(l1..u1, l2..u2, [..])`, row-major -- including a view
+(`= array2d(..)` over introduced variables), which keeps its declared index sets.
+
+Pinned in `tools/fzn_semantics_test.py::test_two_dimensional_arrays`: the two
+element2d constraints above (the pre-change binary answers UNSATISFIABLE), the
+sixteen-point `-a` enumeration with its completion marker, an offset view that
+keeps `array2d(2..3, 5..6, ..)`, and a 2-D parameter element as a regression
+guard.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

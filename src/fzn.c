@@ -1205,11 +1205,13 @@ int fz_read(const char*path,FZModel*m)
                            each element exactly: it can alias an introduced var
                            or be a constant after compiler propagation. */
                         Lin*arr=NULL;int narr=0;
-                        if(parse_array(m,rhs,&arr,&narr)!=0 || (d->n>0&&narr!=d->n)){
+                        int want=fz_decl_cells(d);   /* a 2-D view has n*n2 cells */
+                        if(parse_array(m,rhs,&arr,&narr)!=0 || (want>0&&narr!=want)){
                             if(arr)free_lins(arr,narr);
                             psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
                         }
-                        d->n=narr;d->is_alias=1;
+                        if(d->n2==0)d->n=narr;       /* keep the shape of a 2-D view */
+                        d->is_alias=1;
                         d->alias_idx=(int*)psolve_calloc((size_t)(narr?narr:1),sizeof(int));
                         d->alias_const=(double*)psolve_calloc((size_t)(narr?narr:1),sizeof(double));
                         int contiguous=1,first=-1,ok=1;
@@ -1276,7 +1278,13 @@ int fz_read(const char*path,FZModel*m)
                 else if(!d->n_set)d->n=1;
                 if(is_var){
                     d->base_idx=m->nvars;
-                    m->nvars+=d->n;
+                    /* A 2-D declaration owns n*n2 variables, row-major.  This
+                       used to add only the first dimension's extent, so a
+                       2x2 array got two columns: every element2d encoding
+                       above the first row indexed past the end of the
+                       solution vector, and a satisfiable model answered
+                       UNSATISFIABLE. */
+                    m->nvars+=fz_decl_cells(d);
                 }
                 /* annotations */
                 while(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,"::")==0){
@@ -1407,7 +1415,7 @@ static void fz_parse_search(FZModel*m){
         }
         if(found<0){np=-1;break;}
         FZDecl*decl=&m->decls[found];
-        for(int e=0;e<decl->n;e++){
+        for(int e=0;e<fz_decl_cells(decl);e++){
             int vi=decl->base_idx+e;
             if(np>=cap){cap*=2;prio=(int*)psolve_realloc((void**)&prio,(size_t)cap*sizeof(int));}
             prio[np++]=vi;
@@ -1931,7 +1939,7 @@ static int csp_try_alldiff(const FZModel *m, double *out){
             if(!cont) return 0;
             // gapped will be handled via builder, skip heuristic
         }
-        for(int e=0;e<decl->n;e++){
+        for(int e=0;e<fz_decl_cells(decl);e++){
             int vi=decl->base_idx+e;
             if(vi<0||vi>=nvars) continue;
             long lo,hi;
@@ -1949,7 +1957,7 @@ static int csp_try_alldiff(const FZModel *m, double *out){
     for(int d=0; d<m->ndecl; d++){
         FZDecl *decl=&m->decls[d];
         if(!decl->is_var || decl->base_idx<0 || decl->is_alias) continue;
-        for(int e=0;e<decl->n;e++){
+        for(int e=0;e<fz_decl_cells(decl);e++){
             int vi=decl->base_idx+e;
             long lo,hi;
             if(decl->has_lo && decl->has_hi){ lo=(long)llround(decl->lo[0]); hi=(long)llround(decl->hi[0]); }
@@ -2184,7 +2192,7 @@ static int csp_try_nonlinear(const FZModel *m, double *out){
     for(int d=0; d<m->ndecl; d++){
         FZDecl *decl=&m->decls[d];
         if(!decl->is_var || decl->base_idx<0 || decl->is_alias) continue;
-        for(int e=0;e<decl->n;e++){
+        for(int e=0;e<fz_decl_cells(decl);e++){
             int vi=decl->base_idx+e;
             if(decl->has_lo && decl->has_hi){
                 lo[vi]=(long)llround(decl->lo[0]); hi[vi]=(long)llround(decl->hi[0]); has_bound[vi]=1;
@@ -6394,7 +6402,7 @@ static void fz_print_value(FZKind kind,double value)
 
 static int fz_decl_val_at(const FZDecl*d,const double*x,int nvars,int e,double*out)
 {
-    if(e<0||e>=d->n)return -1;
+    if(e<0||e>=fz_decl_cells(d))return -1;
     if(d->is_var){
         if(d->alias_idx){
             int v=d->alias_idx[e];
@@ -6449,7 +6457,7 @@ static void fz_print_one_solution(const FZModel*m,const double*x,int nvars)
             }
             continue;
         }
-        if(decl->is_array&&decl->n==0){
+        if(decl->is_array&&decl->n==0&&decl->n2==0){
             /* An empty array is part of the answer too: print its empty extent
                instead of dropping the declaration from the line-up (a model
                that declares it and gets no line back is not answered as
@@ -6459,7 +6467,17 @@ static void fz_print_one_solution(const FZModel*m,const double*x,int nvars)
         }
         double first;
         if(fz_decl_val_at(decl,x,nvars,0,&first)!=0)continue;
-        if(decl->is_array){
+        if(decl->is_array&&decl->n2>0){
+            /* A 2-D declaration prints the way MiniZinc prints it:
+               `array2d(l1..u1, l2..u2, [..])`, row-major.  It used to print as
+               array1d with only the first dimension's extent. */
+            int cells=fz_decl_cells(decl);
+            printf("%s = array2d(%d..%d, %d..%d, [",decl->name,
+                   decl->index_lo,decl->index_lo+decl->n-1,
+                   decl->index_lo2,decl->index_lo2+decl->n2-1);
+            for(int e=0;e<cells;e++){double v;if(e)printf(", ");if(fz_decl_val_at(decl,x,nvars,e,&v)!=0)v=0;fz_print_value(decl->kind,v);}
+            printf("]);\n");
+        } else if(decl->is_array){
             int hi=decl->index_lo+decl->n-1;
             printf("%s = array1d(%d..%d, [",decl->name,decl->index_lo,hi);
             for(int e=0;e<decl->n;e++){double v;if(e)printf(", ");if(fz_decl_val_at(decl,x,nvars,e,&v)!=0)v=0;fz_print_value(decl->kind,v);}
@@ -6513,7 +6531,7 @@ static void fz_solve_ctx_init(FZSolveCtx *ctx,const FZModel *m,FZSolution *sol)
     ctx->dedupe_outputs=(sol->all_solutions&&(m->solve_kind==0||m->has_opt_eq));
     if(!ctx->dedupe_outputs)return;
     for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
-        size_t per=(size_t)m->decls[d].n;
+        size_t per=(size_t)fz_decl_cells(&m->decls[d]);
         if(m->decls[d].is_set)per*=(size_t)(m->decls[d].vw>0?m->decls[d].vw:1);
         if(per>SIZE_MAX-ctx->key_len)psolve_fail(PSOLVE_ERR_OOM);
         ctx->key_len+=per;
@@ -6543,7 +6561,8 @@ static int fz_seen_output(FZSolveCtx *ctx,const double *x)
             }
             continue;
         }
-        for(int e=0;e<decl->n;e++){
+        int cells=fz_decl_cells(decl);
+        for(int e=0;e<cells;e++){
             double v=0.0;(void)fz_decl_val_at(decl,x,ctx->sol->nvars,e,&v);
             uint64_t w;
             if(decl->kind==FZ_K_FLOAT){if(v==0.0)v=0.0;memcpy(&w,&v,sizeof(w));}
@@ -7500,7 +7519,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
             }
             continue;
         }
-        for(int e=0;e<decl->n;e++){int vi=decl->base_idx+e;
+        for(int e=0;e<fz_decl_cells(decl);e++){int vi=decl->base_idx+e;
             b.isint[vi]=(decl->kind!=FZ_K_FLOAT);
             /* bool variables are implicitly 0..1 in FlatZinc */
             if(decl->kind==FZ_K_BOOL){ b.lo[vi]=0; b.hi[vi]=1; b.haslo[vi]=1; b.hashi[vi]=1; continue; }
@@ -7623,7 +7642,7 @@ void fz_solve(const FZModel*m,FZSolution*sol)
            second and later columns continuous made the all-solutions lane
            branch on the first column only, so every other set value was never
            enumerated (a 3-value universe reported 2 of its 8 set values). */
-        int ncol = decl->is_set ? decl->n*decl->vw : decl->n;
+        int ncol = decl->is_set ? decl->n*decl->vw : fz_decl_cells(decl);
         for(int e=0;e<ncol;e++){int vi=decl->base_idx+e;if(vi>=0&&vi<ntot&&integer){isint[vi]=1;any_int=1;}}}
     /* introduced (auxiliary) variables for big-M encodings (e.g. the binary
        flag in int_abs) are integer; set them so the MIP keeps them integral. */
