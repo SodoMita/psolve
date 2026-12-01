@@ -7917,7 +7917,7 @@ void fz_print_solution(const FZModel*m,const FZSolution*sol)
 void fz_solution_free(FZSolution*sol){if(!sol)return;psolve_free(sol->x);memset(sol,0,sizeof(*sol));}
 void fz_model_free(FZModel*m){
     if(!m)return;
-    for(int i=0;i<m->ndecl;i++){FZDecl*d=&m->decls[i];psolve_free(d->name);psolve_free(d->alias_idx);psolve_free(d->alias_const);psolve_free(d->par);psolve_free(d->par_int);psolve_free(d->lo);psolve_free(d->hi);psolve_free(d->setvals);}
+    for(int i=0;i<m->ndecl;i++){FZDecl*d=&m->decls[i];psolve_free(d->name);psolve_free(d->alias_idx);psolve_free(d->alias_const);psolve_free(d->par);psolve_free(d->par_int);psolve_free(d->lo);psolve_free(d->hi);psolve_free(d->setvals);psolve_free(d->setmask);psolve_free(d->pset);}
     psolve_free(m->decls);
     FZConstr*c=m->constr;while(c){FZConstr*nx=c->next;for(int i=0;i<c->nargs;i++)psolve_free(c->args[i]);psolve_free(c->args);psolve_free(c->pred);psolve_free(c->orig);psolve_free(c);c=nx;}
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
