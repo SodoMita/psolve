@@ -1511,6 +1511,13 @@ seeded models are written twice, once as bare relations (parenthesised, or with
 a coefficient product on the left) and once as the predicate form the reader
 should produce, and the two runs must print byte-identical output.
 
+`test_two_dimensional_enumeration_differential` keeps the gap closed: 40 seeded
+models over random index sets (`[0..1, 3..4]`, `[2..3, 3..3]`, ..), domains and
+linear rows are solved with `-a`, and the printed projection set must equal the
+brute-forced one cell for cell, with the completion marker and no duplicate
+blocks.  On a build with the pinning reverted it reports `printed 0 of 4 cell
+tuples`.
+
 Pinned in `tools/fzn_semantics_test.py`: `test_two_dimensional_arrays` now also
 covers `a[1, 1]`, an offset `a[2, 6]`/`a[3, 5]` pair, a linear row over two
 subscripts (the model whose answer used to print `0`), a 2-D parameter

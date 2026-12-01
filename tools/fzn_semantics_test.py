@@ -750,6 +750,85 @@ def test_two_dimensional_arrays() -> None:
     require("x = 3;" in out, f"a 2-D parameter element changed: {out}")
 
 
+def _parse_2d_blocks(out: str) -> list[tuple[int, ...]]:
+    """Every `a = array2d(l1..u1, l2..u2, [..]);` block, as a cell tuple."""
+    pat = re.compile(r"^a = array2d\((-?\d+)\.\.(-?\d+), (-?\d+)\.\.(-?\d+), "
+                     r"\[([^\]]*)\]\);$", re.M)
+    got = []
+    for l1, u1, l2, u2, cells in pat.findall(out):
+        got.append((int(l1), int(u1), int(l2), int(u2),
+                    tuple(int(v) for v in cells.replace(" ", "").split(",") if v)))
+    return got
+
+
+def test_two_dimensional_enumeration_differential() -> None:
+    """Random 2-D models: `-a` must print exactly the cells the model admits.
+
+    The 2-D shape was covered by hand-picked models only.  Two bugs lived in
+    that gap: the CP lane pinned (and keyed its `-a` dedupe) on the first
+    extent, so cells off the first row printed their calloc value -- `0` for a
+    `var 1..3` declaration -- while the run still said SAT, and the dedupe
+    buffer was sized for one row.  A randomised differential over declarations,
+    index offsets and linear rows keeps both honest: the printed projection set
+    must equal the brute-forced one, cell for cell.
+    """
+    rng = random.Random(20261125)
+    for case in range(40):
+        l1 = rng.choice([1, 1, 2, 0])
+        u1 = l1 + rng.choice([1, 1, 2])
+        l2 = rng.choice([1, 1, 3])
+        u2 = l2 + rng.choice([1, 1])
+        lo, hi = 1, rng.choice([2, 2, 3])
+        cells = [(i, j) for i in range(l1, u1 + 1) for j in range(l2, u2 + 1)]
+        cons = []
+        for _ in range(rng.randint(1, 3)):
+            k = rng.randint(1, min(3, len(cells)))
+            sel = rng.sample(cells, k)
+            coef = [rng.choice([-1, 1, 1, 2]) for _ in sel]
+            op = rng.choice(["int_lin_eq", "int_lin_le", "int_lin_ne"])
+            rhs = rng.randint(-2, 2 * hi * 2)
+            cons.append((op, coef, sel, rhs))
+
+        def holds(vec):
+            v = dict(zip(cells, vec))
+            for op, coef, sel, rhs in cons:
+                tot = sum(c * v[c2] for c, c2 in zip(coef, sel))
+                if op == "int_lin_eq" and tot != rhs:
+                    return False
+                if op == "int_lin_le" and tot > rhs:
+                    return False
+                if op == "int_lin_ne" and tot == rhs:
+                    return False
+            return True
+
+        expected = {vec for vec in itertools.product(range(lo, hi + 1), repeat=len(cells))
+                    if holds(vec)}
+        body = (f"array [{l1}..{u1}, {l2}..{u2}] of var {lo}..{hi}: a "
+                f":: output_array([{l1}..{u1}, {l2}..{u2}]);\n")
+        for op, coef, sel, rhs in cons:
+            terms = ", ".join(f"a[{i}, {j}]" for i, j in sel)
+            body += (f"constraint {op}([{', '.join(map(str, coef))}], "
+                     f"[{terms}], {rhs});\n")
+        body += "solve satisfy;\n"
+        out = run_model(body, "-a")
+        if not expected:
+            require("=====UNSATISFIABLE=====" in out and "array2d" not in out,
+                    f"2-D case {case} is infeasible but was answered:\n{body}{out}")
+            continue
+        blocks = _parse_2d_blocks(out)
+        got = {t for (*_, t) in blocks}
+        require(all((a_, b_, c_, d_) == (l1, u1, l2, u2) for a_, b_, c_, d_, _ in blocks),
+                f"2-D case {case}: a block lost its index sets:\n{body}{out[:400]}")
+        require(got == expected,
+                f"2-D case {case}: printed {len(got)} of {len(expected)} cell tuples\n"
+                f"{body}missing={sorted(expected - got)[:3]} extra={sorted(got - expected)[:3]}")
+        require("==========\n" in out,
+                f"2-D case {case}: the enumeration is marked incomplete:\n{body}")
+        require(out.count("----------") == len(expected),
+                f"2-D case {case}: {out.count('----------')} blocks for "
+                f"{len(expected)} tuples (duplicates?):\n{body}")
+
+
 def test_unknown_always_explains() -> None:
     """Every UNKNOWN must carry a one-line reason on stderr.
 
@@ -2182,6 +2261,7 @@ def main() -> int:
         test_empty_array_declaration()
         test_set_array_elements()
         test_two_dimensional_arrays()
+        test_two_dimensional_enumeration_differential()
         test_unknown_always_explains()
         test_all_solutions_and_extended_constraints()
         test_cp_minmax_constant_operands()
