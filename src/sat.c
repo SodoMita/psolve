@@ -87,6 +87,7 @@ struct SatSolver {
     long decisions, propagations, conflicts, restarts, reductions;
     double lbd_fast, lbd_slow;  /* Glucose-style moving averages of the LBD */
     long   conflicts_at_restart;
+    long   conflict_budget;     /* 0 = unlimited (see sat_set_conflict_budget) */
 };
 
 /* ---------------------------------------------------------------- utilities */
@@ -648,6 +649,11 @@ void sat_free(SatSolver *s)
     psolve_free(s);
 }
 
+void sat_set_conflict_budget(SatSolver *s, long limit)
+{
+    if (s) s->conflict_budget = limit > 0 ? limit : 0;
+}
+
 void sat_add_clause(SatSolver *s, const int *lits, int n)
 {
     if (!s || !s->ok) return;
@@ -736,6 +742,13 @@ int sat_solve(SatSolver *s)
         if ((s->conflicts & 255) == 0 && psolve_stop()) {
             psolve_free(learnt);
             return 2;                       /* stopped: neither SAT nor UNSAT */
+        }
+        /* A conflict budget (-n on the CLI) bounds this lane the same way: the
+           flag used to be ignored here, so `-n 100` on a hard instance ran to
+           completion (or until killed) with no budget at all. */
+        if (s->conflict_budget > 0 && s->conflicts >= s->conflict_budget) {
+            psolve_free(learnt);
+            return 2;
         }
         int confl = sat_propagate(s);
         if (confl >= 0) {

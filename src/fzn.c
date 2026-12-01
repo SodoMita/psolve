@@ -7092,6 +7092,8 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
     /* wide enough for the model's variables *and* any auxiliary variable an
        encoding introduced (only the linear rows do) */
     SatSolver *sat=sat_new(cnf.nvar>m->nvars?cnf.nvar:m->nvars);
+    /* the CLI's -n bounds this lane too (0 = unlimited) */
+    if(sol->node_limit>0)sat_set_conflict_budget(sat,sol->node_limit);
     for(int i=0;i<cnf.ncl;i++)sat_add_clause(sat,cnf.cls[i],cnf.cln[i]);
 
     if(sol->all_solutions){

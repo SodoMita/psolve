@@ -31,6 +31,11 @@ typedef struct SatSolver SatSolver;
 /* Allocate a solver over `nvars` Boolean variables (indices 0..nvars-1). */
 SatSolver *sat_new(int nvars);
 
+/* Stop the search once `limit` conflicts have been spent (0/negative =
+ * unlimited).  A budget-stopped run returns 2 from sat_solve(), exactly like a
+ * deadline stop: it proves nothing and must not be reported as UNSAT. */
+void sat_set_conflict_budget(SatSolver *s, long limit);
+
 /* Add one clause.  `lits` holds literals as +-(var+1).  Duplicate literals and
  * tautologies are absorbed (a tautological clause is dropped); an empty clause
  * makes the instance immediately unsatisfiable. */

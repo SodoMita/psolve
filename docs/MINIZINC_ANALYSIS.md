@@ -1154,6 +1154,20 @@ PHP(11,10) under `-t 200` now stops at ~0.2 s with `=====UNKNOWN=====`; the same
 model under `-t 500` on the CP-heavy reading stopped at 0.5 s where it used to
 run 50 s.  Pinned in `test_solve_annotations` with the pigeonhole instance.
 
+`-n` had exactly the same hole -- it reached only the MIP lane -- and is fixed
+the same way: `sat_set_conflict_budget` bounds CDCL by conflicts (a stopped run
+returns the same 2), and the CP search compares against the user budget before
+its own cap, returning `-2`.  Both print the truncation notice:
+
+```
+fznsolve: search truncated after 125 nodes (node limit 100, time limit 0 ms): no proven verdict
+=====UNKNOWN=====
+```
+
+An `-a` enumeration cut by either budget prints the solutions found so far and
+**no** `==========` -- the set is visibly incomplete (`-a -n 50` on 8-queens: two
+blocks, no marker).  Pinned alongside the `-t` case.
+
 ### 11.9 An unreadable objective used to be answered as `satisfy`
 
 `parse_lin` is what turns the objective text of a solve item into columns and

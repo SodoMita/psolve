@@ -1669,34 +1669,67 @@ def test_solve_annotations() -> None:
     # deadline has to stop and say UNKNOWN.  Before the SAT lane polled
     # psolve_stop() the flag did nothing there and the process ran until
     # something outside killed it.
-    pigeons, holes = 11, 10
-    lines = ["var bool: x%d_%d :: output_var;" % (i, j)
-             for i in range(1, pigeons + 1) for j in range(1, holes + 1)]
-    lines += ["constraint bool_clause([%s], []);"
-              % ", ".join("x%d_%d" % (i, j) for j in range(1, holes + 1))
-              for i in range(1, pigeons + 1)]
-    for j in range(1, holes + 1):
-        for i in range(1, pigeons + 1):
-            for k in range(i + 1, pigeons + 1):
-                lines.append("constraint bool_clause([], [x%d_%d, x%d_%d]);"
-                             % (i, j, k, j))
-    lines.append("solve satisfy;")
-    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
-        f.write("\n".join(lines) + "\n")
-        path = pathlib.Path(f.name)
-    try:
-        started = time.time()
-        r = subprocess.run([str(SOLVER), "-t", "200", str(path)], text=True,
-                           capture_output=True, timeout=120)
-        elapsed = time.time() - started
-    finally:
-        path.unlink(missing_ok=True)
+    def pigeonhole(pigeons: int, holes: int) -> str:
+        lines = ["var bool: x%d_%d :: output_var;" % (i, j)
+                 for i in range(1, pigeons + 1) for j in range(1, holes + 1)]
+        lines += ["constraint bool_clause([%s], []);"
+                  % ", ".join("x%d_%d" % (i, j) for j in range(1, holes + 1))
+                  for i in range(1, pigeons + 1)]
+        for j in range(1, holes + 1):
+            for i in range(1, pigeons + 1):
+                for k in range(i + 1, pigeons + 1):
+                    lines.append("constraint bool_clause([], [x%d_%d, x%d_%d]);"
+                                 % (i, j, k, j))
+        lines.append("solve satisfy;")
+        return "\n".join(lines) + "\n"
+
+    def budget_run(text: str, *flags: str):
+        with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+            f.write(text)
+            path = pathlib.Path(f.name)
+        try:
+            started = time.time()
+            r = subprocess.run([str(SOLVER), *flags, str(path)], text=True,
+                               capture_output=True, timeout=120)
+            return r, time.time() - started
+        finally:
+            path.unlink(missing_ok=True)
+
+    hard = pigeonhole(11, 10)          # minutes without a budget
+    r, elapsed = budget_run(hard, "-t", "200")
     require(r.returncode == 0, f"php -t 200: {r.stderr}")
     require("=====UNKNOWN=====" in r.stdout,
             f"the deadline did not stop the SAT lane: {r.stdout}")
     require("search truncated" in r.stderr,
             f"the deadline stop was not reported: {r.stderr!r}")
     require(elapsed < 60, f"the deadline took {elapsed:.1f}s to fire")
+    # -n bounds the SAT lane as well (it used to be ignored there entirely)
+    r, elapsed = budget_run(hard, "-n", "100")
+    require("=====UNKNOWN=====" in r.stdout and "node limit 100" in r.stderr,
+            f"-n did not bound the SAT lane: {r.stdout} {r.stderr!r}")
+    require(elapsed < 60, f"the -n budget took {elapsed:.1f}s to fire")
+    # ... and the CP lane: a search-heavy n-queens variant under -n 10
+    heavy = ["array [1..20] of var 1..20: q :: output_array([1..20]);",
+             "constraint all_different_int(q);"]
+    for i in range(1, 21):
+        for j in range(i + 1, 21):
+            heavy.append("constraint int_lin_ne([1, -1], [q[%d], q[%d]], %d);"
+                         % (i, j, i - j))
+            heavy.append("constraint int_lin_ne([1, 1], [q[%d], q[%d]], %d);"
+                         % (i, j, i + j))
+    heavy.append("solve satisfy;")
+    r, elapsed = budget_run("\n".join(heavy) + "\n", "-n", "10")
+    require("=====UNKNOWN=====" in r.stdout and "node limit 10" in r.stderr,
+            f"-n did not bound the CP lane: {r.stdout} {r.stderr!r}")
+    # a truncated enumeration must not close with ==========
+    r = run_all(queens(8))
+    require(r.stdout.count("----------") == 92, f"-a 8-queens: {r.stdout.count('----------')}")
+    r, _ = budget_run(queens(8), "-a", "-n", "50")
+    require(r.stdout.count("----------") < 92, f"-a -n 50 enumerated everything: {r.stdout}")
+    require("==========" not in r.stdout,
+            f"a truncated enumeration printed the completion marker: {r.stdout}")
+    require("search truncated" in r.stderr,
+            f"a truncated enumeration was silent: {r.stderr!r}")
 
     # A strategy this engine cannot express is reported, not silently accepted;
     # so is a variable list it cannot map (a subscripted name).

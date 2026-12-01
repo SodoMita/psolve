@@ -4232,6 +4232,9 @@ static int cp_shop_push_bound(CP*cp,CPShop*S);
    which solution is found first and how fast, never which solutions exist.  The
    engine's own order is first_fail + indomain_min; those are exactly the two
    defaults of the MiniZinc annotation vocabulary this understands. */
+/* Node budget from the CLI's -n (0 = use the engine's own cap).  It used to be
+   ignored here entirely: `-n 10` on a hard model ran to the built-in cap. */
+static long cp_node_budget=0;
 static int cp_hint_valid=0,cp_hint_var=0,cp_hint_val=0,cp_hint_nprio=0;
 static int cp_hint_used=0;   /* the hinted branch was actually taken */
 static const int *cp_hint_prio=NULL;
@@ -4265,6 +4268,9 @@ static int cp_solve_rec(CP*cp,CPCR*cr,int nc,unsigned char*searchme,double*outx,
        distinct code is used so the existing node-cap semantics stay untouched:
        -2 means "stopped by a budget", which the caller reports as a limit. */
     if(psolve_stop()) return -2;
+    /* a user budget is a limit like the deadline: -2 (status 4), not the node-cap
+       code, which means "the engine gave up, try another lane" */
+    if(cp_node_budget>0&&*nodectr>cp_node_budget) return -2;
     if(*nodectr>(shop?CP_MAXNODES_SHOP:CP_MAXNODES)) return (all||opt)?4:-1;
     int pr=cp_propagate(cp,cr,nc);
     if(pr==1) return 0;
@@ -5519,7 +5525,9 @@ static int fz_cp_try(const FZModel*m,FZSolution*sol){
     cp_hint_valid=m->search.valid;cp_hint_var=m->search.var_choice;
     cp_hint_val=m->search.val_choice;cp_hint_nprio=m->search.nprio;
     cp_hint_prio=m->search.prio;cp_hint_used=0;
+    cp_node_budget=sol->node_limit>0?sol->node_limit:0;
     int r=fz_cp_try_body(m,sol);
+    cp_node_budget=0;
     /* A specialised route inside the engine (Régin all_different, the
        scheduling construction) can answer without the hinted search running at
        all; then the annotation was NOT applied, however correct the answer. */
