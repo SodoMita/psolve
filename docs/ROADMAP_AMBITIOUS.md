@@ -787,10 +787,12 @@ the way the community measures.
   — fixed, MINIZINC_ANALYSIS §11.7), and the part that maps onto the CP search
   **is applied**: `first_fail`/`input_order` and `indomain_min`/`indomain_max`
   for the variables the annotation names, in its order.  What remains to do is
-  everything else — `seq_search` composition, `dom_w_deg`/`occurrence`/`split`,
-  restarts, and applying a hint inside the specialised routes (Régin
-  `all_different`, the scheduling construction) and the non-CP lanes, which
-  currently report the hint as not applied.  `-f` remains an accepted no-op.
+  everything else — `dom_w_deg`/`occurrence`/`split`, restarts, and applying a
+  hint inside the specialised routes (Régin `all_different`, the scheduling
+  construction) and the non-CP lanes, which currently report the hint as not
+  applied.  `seq_search` needs no work of its own: its first element *is* the
+  order for a complete search, and that element is honored.  `-f` remains an
+  accepted no-op.
 - Honor `int_search`/`bool_search`/`seq_search` variable orders and
   indomain strategies (map to CP/MIP branching hints); give `-f` (free
   search) a real, documented policy instead of today's accepted-no-op.

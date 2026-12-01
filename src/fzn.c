@@ -1199,6 +1199,18 @@ static void fz_parse_search(FZModel*m){
     if(!m->search_ann)return;
     const char*t=m->search_ann;
     while(*t==' '||*t=='\t'||*t=='\n')t++;
+    /* `seq_search([int_search(...), ...])`: the FIRST element is the whole
+       order when it is a complete search -- a complete search exhausts the
+       space, so the later ones never fire.  Which makes honoring the first one
+       exact, not an approximation.  (An incomplete first element or an element
+       that is not a search annotation leaves the hint unapplied.) */
+    if(strncmp(t,"seq_search",10)==0){
+        const char*a=strstr(t,"int_search(");
+        const char*b=strstr(t,"bool_search(");
+        const char*inner=(a&&b)?(a<b?a:b):(a?a:b);
+        if(!inner)return;
+        t=inner;
+    }
     const char*head=NULL;int headlen=0;
     if(strncmp(t,"int_search",10)==0){head=t+10;headlen=10;}
     else if(strncmp(t,"bool_search",11)==0){head=t+11;headlen=11;}

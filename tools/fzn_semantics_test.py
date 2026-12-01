@@ -1567,7 +1567,7 @@ def test_solve_annotations() -> None:
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
         f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"
                 "constraint all_different_int(q);\n"
-                "solve :: seq_search([int_search(q, input_order, indomain_max, complete)]) satisfy;\n")
+                "solve :: dom_w_deg satisfy;\n")
         path = pathlib.Path(f.name)
     try:
         result = subprocess.run([str(SOLVER), str(path)], text=True,
@@ -1578,7 +1578,7 @@ def test_solve_annotations() -> None:
     require("q = array1d(1..3, [" in result.stdout, f"annotated satisfy: {result.stdout}")
     require("search annotation not applied" in result.stderr,
             f"the unapplied strategy was not reported: {result.stderr!r}")
-    require("seq_search" in result.stderr,
+    require("dom_w_deg" in result.stderr,
             f"the notice does not name the annotation: {result.stderr!r}")
 
     # The two choices this engine has an exact counterpart for ARE applied, and
@@ -1619,6 +1619,19 @@ def test_solve_annotations() -> None:
     require("a = 6;" in first_solution(nonlin.format(
         solve=" :: int_search([a, b], input_order, indomain_max, complete)")).stdout,
         "annotated int_times search was not applied")
+    # `seq_search([complete, ...])`: the first element is the whole order, so it
+    # is applied exactly; an unsupported first element is still reported.
+    for inner, want in (("indomain_max", "[3, 3]"), ("indomain_min", "[1, 1]")):
+        r = first_solution(table.format(
+            solve=" :: seq_search([int_search(q, input_order, %s, complete)])" % inner))
+        require("q = array1d(1..2, %s);" % want in r.stdout,
+                f"seq_search first element ({inner}) not applied: {r.stdout}")
+        require("not applied" not in r.stderr,
+                f"an applied seq_search was reported as unapplied: {r.stderr!r}")
+    r = first_solution(table.format(
+        solve=" :: seq_search([int_search(q, dom_w_deg, indomain_min, complete)])"))
+    require("not applied" in r.stderr,
+            f"an unsupported seq_search element was accepted silently: {r.stderr!r}")
     # A strategy this engine cannot express is reported, not silently accepted;
     # so is a variable list it cannot map (a subscripted name).
     for ann in ("dom_w_deg", "occurrence"):

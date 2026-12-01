@@ -1098,13 +1098,17 @@ order*, and two of the four MiniZinc choices map onto theirs exactly:
 | `indomain_max` | descending |
 
 The variables the annotation names are branched on first, in the annotation's
-order (a whole array name expands to its elements).  Because these only reorder
+order (a whole array name expands to its elements).  `seq_search([s1, s2, ...])`
+is honored through its **first** element: a complete search exhausts the space,
+so `s2` and the rest can never fire -- honoring `s1` is exact, not an
+approximation.  An unsupported first element (or an incomplete one) is reported.  Because these only reorder
 the search, they can change *which* solution is found first and how fast -- never
 which solutions exist, so every enumeration gate still sees the same set.
 
-What is *not* applied is reported, not swallowed: `seq_search`, an unsupported
-choice (`dom_w_deg`, `occurrence`, `split`, `restart_*`, ...), a variable list
-with subscripts (`[q[1], q[2]]`), and -- this one matters -- a model that a
+What is *not* applied is reported, not swallowed: an unsupported choice
+(`dom_w_deg`, `occurrence`, `split`, `restart_*`, ...), a variable list with
+subscripts (`[q[1], q[2]]`), a `seq_search` whose first element is not one of
+the understood searches, and -- this one matters -- a model that a
 specialised route answered without running the hinted search at all (the
 matching-based `all_different` fast path, the scheduling construction, or any
 non-CP lane):
