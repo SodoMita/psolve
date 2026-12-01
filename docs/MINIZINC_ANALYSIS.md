@@ -1131,29 +1131,53 @@ negation (`-x`), coefficient products (`2*x + 1`) and array elements
 (`maximize q[1]`) all still solve, and are pinned next to the three declines in
 `test_solve_annotations`.
 
-### 11.10 `-a` under an objective reports one optimum, and says so
+### 11.10 `-a` under an objective enumerates every optimal solution
 
 MiniZinc's `-a` means "all solutions"; for an optimization model the driver
-expects *every optimal solution*.  Only satisfaction models reach the CP
-enumeration lane (`fzn.c`, `all_solutions && solve_kind == 0`), so an
-optimization model goes through the MIP lane and `-a` prints the last improving
-node -- i.e. one optimal solution:
+expects *every optimal solution*.  Only satisfaction models reached the
+enumeration lane (`all_solutions && solve_kind == 0`; the MIP lane only branches
+out lattice points when `stop_at_feasible` is set), so an optimization model went
+through the ordinary optimum search and `-a` printed the last improving node --
+one optimum, with the rest silently missing:
 
 ```
-$ fznsolve -a all_different(q) maximize q[1]+q[2]   # over 1..4
-q = array1d(1..4, [3, 4, 2, 1]);   # the other three optima are not printed
+$ fznsolve -a all_different(q) maximize q[1]+q[2]   # over 1..4, before
+q = array1d(1..4, [3, 4, 2, 1]);   # three optima not printed
 ```
 
-This *under*-reports rather than misreports (the printed point is optimal), so it
-is a completeness gap, not a soundness one.  It is now announced on stderr when
-it happens --
+The enumerated point was optimal, so this under-reported rather than
+misreported, but the driver contract was not met.  `-a` under an objective is now
+two-phase:
+
+1. an ordinary single-solution solve proves z\* (or hands back exactly what a
+   non-enumerating run would: UNSAT, UNKNOWN, a limit's incumbent);
+2. the model is re-solved with the objective pinned as a row (`sum c_i x_i = z*`;
+   no big-M, no tolerance -- z\* came from the same rows) and the enumeration
+   lane lists every point that satisfies it.
 
 ```
-fznsolve: -a under an objective prints one optimal solution (all optima are not enumerated)
+$ fznsolve -a all_different(q) maximize q[1]+q[2]   # after: all four optima
+q = array1d(1..4, [3, 4, 2, 1]);
+q = array1d(1..4, [4, 3, 2, 1]);
+q = array1d(1..4, [3, 4, 1, 2]);
+q = array1d(1..4, [4, 3, 1, 2]);
+==========
 ```
 
--- and filed in ROADMAP_AMBITIOUS §11.5 with the two-phase fix (prove z\*,
-then re-solve with `objective == z*` in the enumeration lane).
+Details that matter: a **constant objective** needs no pinning row (every
+solution is optimal, so phase 2 is a plain enumeration); a **unique optimum**
+still prints one block; **auxiliary columns** (SOS1 set-domain selectors,
+element selectors) are deduped on the output projection, so `var {1,3,5}: x;
+solve maximize 7;` prints three blocks, not nine; an **infeasible** model prints
+`=====UNSATISFIABLE=====`; and a model with a **continuous output** has
+infinitely many optima, so it declines with a reason instead of showing one
+vertex:
+
+```
+flatzinc: -a under an objective with a continuous output has infinitely many optima: no enumeration
+```
+
+Pinned in `tools/fzn_semantics_test.py::test_solve_annotations`.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

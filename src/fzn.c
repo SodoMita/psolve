@@ -6237,7 +6237,7 @@ static void fz_solve_ctx_init(FZSolveCtx *ctx,const FZModel *m,FZSolution *sol)
 {
     memset(ctx,0,sizeof(*ctx));
     ctx->m=m;ctx->sol=sol;
-    ctx->dedupe_outputs=(sol->all_solutions&&m->solve_kind==0);
+    ctx->dedupe_outputs=(sol->all_solutions&&(m->solve_kind==0||m->has_opt_eq));
     if(!ctx->dedupe_outputs)return;
     for(int d=0;d<m->ndecl;d++)if(m->decls[d].is_output){
         size_t per=(size_t)m->decls[d].n;
@@ -7103,6 +7103,47 @@ void fz_solve(const FZModel*m,FZSolution*sol)
                 buf, strlen(m->objective_bad)>=120?"...":"");
         sol->status=2;return;
     }
+    /* `-a` under an objective (see FZModel.has_opt_eq): two phases, so the
+       enumeration is over the OPTIMAL solutions only.  Phase 1 is an ordinary
+       single-solution solve -- it either proves z* or hands back exactly what a
+       non-enumerating run would report (UNSAT, UNKNOWN, time-limited
+       incumbent). */
+    if(sol->all_solutions && m->solve_kind!=0 && !m->has_opt_eq){
+        /* A continuous output makes the optimal set infinite: there is no
+           finite list to print, so decline instead of showing one vertex as if
+           it were the whole answer (the same rule satisfaction `-a` follows). */
+        for(int d=0;d<m->ndecl;d++)
+            if(m->decls[d].is_output&&m->decls[d].is_var&&m->decls[d].kind==FZ_K_FLOAT){
+                fprintf(stderr,"flatzinc: -a under an objective with a continuous output has infinitely many optima: no enumeration\n");
+                sol->status=2;return;
+            }
+        FZSolution probe; memset(&probe,0,sizeof probe);
+        probe.node_limit=sol->node_limit;
+        fz_solve(m,&probe);
+        if(probe.status!=0){
+            sol->status=probe.status;
+            sol->nodes=probe.nodes;
+            if(probe.status==5){        /* a verified incumbent, not a proof */
+                sol->nvars=probe.nvars;
+                sol->x=(double*)psolve_calloc((size_t)(probe.nvars?probe.nvars:1),sizeof(double));
+                if(probe.x)memcpy(sol->x,probe.x,(size_t)probe.nvars*sizeof(double));
+                sol->obj=probe.obj;
+            }
+            fz_solution_free(&probe);
+            return;
+        }
+        /* (A constant objective needs no pinning row: every solution is
+           optimal, so phase 2 is a plain enumeration -- the row block below
+           skips an empty objective.) */
+        FZModel m2=*m;                  /* shallow: phase 2 must not re-enter phase 1 */
+        m2.has_opt_eq=1;m2.opt_eq=probe.obj;
+        sol->num_solutions=0;
+        fz_solve(&m2,sol);
+        sol->nodes+=probe.nodes;
+        sol->obj=probe.obj;             /* every enumerated point is optimal */
+        fz_solution_free(&probe);
+        return;
+    }
     int nv=m->nvars; sol->nvars=nv; sol->x=(double*)psolve_calloc((size_t)(nv?nv:1),sizeof(double));
     /* Try the finite-domain CP engine first for pure integer satisfaction
        (solve satisfy) CSPs with combinatorial/nonlinear predicates; it solves
@@ -7179,7 +7220,17 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         lin_free(&eq);lin_free(&sum);psolve_free(bs);
     }
     for(FZConstr*c=m->constr;c;c=c->next){int r=handle_constraint((FZModel*)m,&b,c);if(r!=0)unhandled=1;}
-    if(sol->all_solutions&&m->solve_kind==0){
+    /* Phase 2 of `-a` under an objective: enumerate the models whose objective
+       equals the proven optimum.  The row is the objective itself, so it needs
+       no big-M and no tolerance: z* came from the same rows. */
+    if(m->has_opt_eq&&m->objective.n>0){
+        Lin orow;memset(&orow,0,sizeof(orow));
+        for(int i=0;i<m->objective.n;i++)lin_term(&orow,m->objective.idx[i],m->objective.coef[i]);
+        orow.constant=m->objective.constant;
+        b_put(&b,'=',m->opt_eq,&orow);
+        lin_free(&orow);
+    }
+    if(sol->all_solutions&&(m->solve_kind==0||m->has_opt_eq)){
         /* A finite list cannot be a complete enumeration of a continuous
            output domain.  Do not print one LP vertex followed by the FlatZinc
            completion marker as if infinitely many float solutions were done. */
@@ -7264,7 +7315,11 @@ void fz_solve(const FZModel*m,FZSolution*sol)
         mip.n=ntot;mip.m=b.nrows;mip.c=lp.c;mip.Acolptr=lp.Acolptr;mip.Arow=lp.Arow;mip.Aval=lp.Aval;
         mip.rel=lp.rel;mip.b=lp.b;mip.l=lp.l;mip.u=lp.u;mip.maximize=lp.maximize;
         mip.isint=isint;mip.mip_gap=1e-4;  /* TOLSHEET TOL-FZN-MIPGAP */
-        mip.stop_at_feasible = (m->solve_kind==0);   /* satisfy: first feasible is enough */
+        /* satisfy: first feasible is enough.  `-a` phase 2 (has_opt_eq) also
+           asks for lattice-point enumeration rather than an optimum search --
+           the optimum is already pinned as a row, so what is left to do is
+           enumerate every point that satisfies it. */
+        mip.stop_at_feasible = (m->solve_kind==0 || m->has_opt_eq);
         mip.all_solutions = sol->all_solutions;
         mip.on_solution = fz_solution_cb;
         mip.solution_user_data = &ctx;

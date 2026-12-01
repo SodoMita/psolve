@@ -121,6 +121,14 @@ typedef struct {
        arbitrary witness that looked like an ordinary solution.  The text is
        kept for the notice; fz_solve declines the model (status 2). */
     char *objective_bad;
+    /* `-a` under an objective, phase 2: phase 1 proves the optimum z* (an
+       ordinary single-solution solve), phase 2 re-solves with the objective
+       pinned to z* and enumerates.  MiniZinc's -a means "all solutions", which
+       for an optimization model is every optimal solution; the enumeration lane
+       only ran for `satisfy`, so -a under an objective printed the last
+       improving node and nothing else. */
+    int    has_opt_eq;
+    double opt_eq;
     /* solve item */
     int  solve_kind;   /* 0 satisfy, 1 minimize, 2 maximize */
     FZLin objective;   /* for minimize/maximize */

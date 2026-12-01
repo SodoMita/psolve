@@ -1519,22 +1519,50 @@ def test_solve_annotations() -> None:
     out = run_model("var 1..5: x :: output_var;\nsolve minimize 5;\n")
     require("==========" in out and "objective=5" in out,
             f"constant objective lost: {out}")
-    # -a under an objective: one optimum, and it says so (MiniZinc's -a wants
-    # every optimum; we under-report, so the notice must be there)
-    with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
-        f.write("array [1..4] of var 1..4: q :: output_array([1..4]);\n"
-                "constraint all_different_int(q);\n"
-                "solve maximize q[1] + q[2];\n")
-        path = pathlib.Path(f.name)
-    try:
-        result = subprocess.run([str(SOLVER), "-a", str(path)], text=True,
-                                capture_output=True, timeout=10)
-    finally:
-        path.unlink(missing_ok=True)
-    require(result.stdout.count("----------") == 1,
-            f"-a under an objective changed: {result.stdout}")
-    require("one optimal solution" in result.stderr,
-            f"-a under an objective is silent about it: {result.stderr!r}")
+    # -a under an objective enumerates EVERY optimal solution (MiniZinc's
+    # contract), by proving z* first and then enumerating with the objective
+    # pinned.  It used to print the last improving node and nothing else.
+    def run_all(text: str):
+        with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
+            f.write(text)
+            path = pathlib.Path(f.name)
+        try:
+            return subprocess.run([str(SOLVER), "-a", str(path)], text=True,
+                                  capture_output=True, timeout=20)
+        finally:
+            path.unlink(missing_ok=True)
+
+    res = run_all("array [1..4] of var 1..4: q :: output_array([1..4]);\n"
+                  "constraint all_different_int(q);\n"
+                  "solve maximize q[1] + q[2];\n")
+    require(res.stdout.count("----------") == 4,
+            f"all-optima enumeration (all_different): {res.stdout}")
+    require("==========" in res.stdout, f"no completion marker: {res.stdout}")
+    res = run_all("var 0..3: x :: output_var;\nvar 0..3: y :: output_var;\n"
+                  "constraint int_eq(x + y, 3);\nsolve maximize x + y;\n")
+    pairs = sorted((int(a), int(b)) for a, b in
+                   __import__("re").findall(r"x = (\d+);\s*y = (\d+);", res.stdout))
+    require(pairs == [(0, 3), (1, 2), (2, 1), (3, 0)],
+            f"all-optima enumeration (x+y=3): {res.stdout}")
+    # a unique optimum stays a single block; a constant objective enumerates all
+    res = run_all("var 0..3: x :: output_var;\nvar 0..3: y :: output_var;\n"
+                  "constraint int_le(x, 2);\nconstraint int_le(y, 1);\n"
+                  "solve minimize x + y;\n")
+    require(res.stdout.count("----------") == 1, f"unique optimum: {res.stdout}")
+    res = run_all("var 0..3: x :: output_var;\nsolve maximize 5;\n")
+    require(res.stdout.count("----------") == 4,
+            f"constant objective enumerates every solution: {res.stdout}")
+    # infeasible enumeration and an infinite optimal set both decline honestly
+    res = run_all("var 0..3: x :: output_var;\nconstraint int_gt(x, 5);\n"
+                  "solve maximize x;\n")
+    require("=====UNSATISFIABLE=====" in res.stdout, f"infeasible -a: {res.stdout}")
+    res = run_all("var 0..3: x :: output_var;\nvar 0.0..1.0: f :: output_var;\n"
+                  "constraint int_le(x, 1);\nconstraint float_le(f, 0.5);\n"
+                  "solve maximize x + f;\n")
+    require("=====UNKNOWN=====" in res.stdout and "\n x = " not in res.stdout,
+            f"continuous optima must decline: {res.stdout}")
+    require("infinitely many optima" in res.stderr,
+            f"continuous optima decline is silent: {res.stderr!r}")
     # ... and the ignored strategy is reported rather than swallowed
     with tempfile.NamedTemporaryFile("w", suffix=".fzn", delete=False) as f:
         f.write("array [1..3] of var 1..3: q :: output_array([1..3]);\n"

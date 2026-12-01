@@ -801,12 +801,11 @@ the way the community measures.
   ≥5× vs cold; verdicts identical to cold solves.
 
 ### 11.5 Output & statistics parity
-- **Known gap (2026-11-25):** `-a` under an objective prints one optimal
-  solution, not all of them: only satisfaction models reach the CP enumeration
-  lane, so an optimization model's `-a` stops at the last improving node
-  (MINIZINC_ANALYSIS §11.10).  The CLI announces it; the fix is two-phase --
-  prove z\*, then re-solve with `objective == z*` through the enumeration
-  lane (MIP all-solutions enumeration already exists for satisfaction).
+- **`-a` under an objective (2026-11-25):** now enumerates every optimal
+  solution -- phase 1 proves z\*, phase 2 re-solves with the objective pinned as
+  a row and enumerates, with auxiliary columns deduped on the output projection.
+  A continuous output (infinitely many optima) declines with a reason, and a
+  constant objective is a plain enumeration (MINIZINC_ANALYSIS §11.10).
 - `-a`/`-i`/`-p` parity with driver expectations, deterministic solution
   order, full `%%%mzn-stat` set MiniZinc Challenge tooling expects
   (propagations, conflicts, restarts when those exist).
