@@ -449,6 +449,12 @@ python3 tools/alldiff_scc_verify.py 200 271828 || { echo "alldiff_scc_verify: FA
 echo "[8.25/8] FlatZinc strict/reified-int + float + table/circuit semantics..."
 python3 tools/fzn_semantics_test.py
 python3 tools/fzn_bool_diff.py
+# Repeated variables in array arguments: every other generator uses distinct
+# variables, which is exactly the blind spot that hid the array_bool_and row bug
+# (docs/MINIZINC_ANALYSIS.md 11.25).  Solution-set equality, so a per-entry
+# subtraction or a position counted once cannot pass.
+echo -n "fzn_dup_verify (repeated array elements vs brute force): "
+python3 tools/fzn_dup_verify.py 20261201 | sed 's/.*: //' || { echo "fzn_dup_verify: FAIL"; exit 1; }
 echo -n "table_verify (randomized, vs brute force): "
 python3 tools/table_verify.py 250 20240607 | sed 's/.*: //'
 echo -n "extrema_verify (randomized, vs brute force): "

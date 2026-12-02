@@ -1808,6 +1808,36 @@ longer parities at 6..10 elements -- which cross the SAT lane's 8-operand cap an
 hand the model to the CP fold -- and constant results), 496 -> 1492 models.  It
 reports the `[x, x]` case on the pre-change binary.
 
+### 11.26 Every gate drew its array elements from distinct variables
+
+The bug in 11.25 survived because of a property none of the generators had: they
+build arrays out of *distinct* variables.  With distinct elements every
+coefficient in a linear form is 1, so "subtract one per entry" and "subtract the
+coefficient" agree, and a handler that conflates the array length with the number
+of distinct variables is invisible.  `tools/fzn_dup_verify.py` closes that
+blind spot: eleven families, each with at least one repeated variable inside the
+array argument, exhaustive over the free domains, compared as **solution-set
+equality** (not a verdict, not a witness) --
+
+`count_e{q,leq,geq,lt,gt,ne}`, `fzn_among`, `array_int_minimum`/`maximum`,
+`fzn_sort`, `nvalue`, `all_equal`/`increasing`/`strictly_increasing`,
+`global_cardinality`, `fzn_value_precede_int`, `set_card([S, S], k)` (the
+cardinality of a multiset of sets: `k = 2|S|`), `fzn_all_disjoint([S, S])` (a set
+disjoint from itself is empty) and `int_lin_le` with the same variable twice (the
+coefficients add).
+
+It is not a formality: on `1e252ee` -- the tree before 11.20 -- `gen_set_card_dup`
+reports four solution-set mismatches, because `set_card([S, S], k)` answered
+`k = |S|`.  On the current tree it is 44/0 over any seed, and `test.sh` runs it
+next to `fzn_bool_diff.py`.
+
+Two probe mistakes are worth recording, both of which looked like declines and
+were not.  `fzn_among` takes its arguments as `(n, xs, S)` -- writing
+`among(xs, S, n)` is a type error against the bridge, not a gap -- and `at_most`,
+bare `sort`, `fzn_arg_sort` and `fzn_minimum` are not FlatZinc builtin names: the
+inventory's spellings (`fzn_sort`, `fzn_value_precede_int`, `array_int_minimum`)
+are the ones that exist, and they encode.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
