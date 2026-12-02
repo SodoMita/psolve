@@ -34,6 +34,36 @@ def case(name, fzn, doms, cons, obj, proj, marker="=========="):
     CASES.append((name, fzn, doms, cons, obj, proj, marker))
 
 
+def parse_value(value):
+    """Scalar int/bool/set, or a 1-D array of them."""
+    value = value.strip()
+    if value.startswith("{"):                      # a set value, e.g. {1, 2}
+        inner = value[1:-1].strip()
+        return frozenset(int(x) for x in inner.split(",")) if inner else frozenset()
+    if value in ("true", "false"):
+        return value == "true"
+    mm = re.match(r"^array1d\(([-\d]+)\.\.([-\d]+), \[(.*)\]\)$", value)
+    if mm:
+        inner = mm.group(3).strip()
+        if not inner:
+            return ()
+        parts, depth, cur = [], 0, ""
+        for ch in inner:                           # split on top-level commas only
+            if ch in "[{(":
+                depth += 1
+            elif ch in "]})":
+                depth -= 1
+            if ch == "," and depth == 0:
+                parts.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        if cur.strip():
+            parts.append(cur)
+        return tuple(parse_value(x) for x in parts)
+    return int(value)
+
+
 def parse(stdout):
     """Printed blocks plus the terminal marker."""
     blocks, cur = [], {}
@@ -49,14 +79,7 @@ def parse(stdout):
         if not m:
             continue
         name, value = m.group(1), m.group(2)
-        if value in ("true", "false"):
-            cur[name] = value == "true"
-        else:
-            mm = re.match(r"^array1d\(([-\d]+)\.\.([-\d]+), \[(.*)\]\)$", value)
-            if mm:
-                cur[name] = tuple(int(x) for x in mm.group(3).split(",") if x.strip())
-            else:
-                cur[name] = int(value)
+        cur[name] = parse_value(value)
     return blocks, None
 
 
@@ -204,6 +227,87 @@ solve maximize 2*x + y;
     ["2*x + y <= 6"],
     lambda s: 2 * s["x"] + s["y"],
     lambda s: (s["x"], s["y"]),
+)
+
+SUBSETS2 = [frozenset(), frozenset({1}), frozenset({2}), frozenset({1, 2})]
+
+# The array reading of set_card under an objective: the sum is what is maximised,
+# so taking element 0 alone returns 2 instead of 4 (docs 11.20).
+create(
+    "set_card_array",
+    """var set of 1..2: A :: output_var;
+var set of 1..2: B :: output_var;
+var 0..4: k :: output_var;
+constraint set_card([A, B], k);
+solve maximize k;
+""",
+    {"A": SUBSETS2, "B": SUBSETS2, "k": list(range(5))},
+    ["k == len(A) + len(B)"],
+    lambda s: s["k"],
+    lambda s: (s["A"], s["B"], s["k"]),
+)
+
+# A reified count under an objective: the optimum is a whole family, so this
+# checks the all-optimal enumeration, not just z*.
+create(
+    "set_card_reif_ties",
+    """var set of 1..2: A :: output_var;
+var set of 1..2: B :: output_var;
+var bool: b :: output_var;
+constraint set_card_reif([A, B], 2, b);
+solve maximize b;
+""",
+    {"A": SUBSETS2, "B": SUBSETS2, "b": [False, True]},
+    ["b == (len(A) + len(B) == 2)"],
+    lambda s: 1 if s["b"] else 0,
+    lambda s: (s["A"], s["B"], s["b"]),
+)
+
+# count over an array that repeats a variable (docs 11.25/11.26), maximised.
+create(
+    "count_dup",
+    """var 1..2: x :: output_var;
+var 1..2: y :: output_var;
+var 0..3: n :: output_var;
+constraint count_eq([x, x, y], 1, n);
+solve maximize n;
+""",
+    {"x": [1, 2], "y": [1, 2], "n": list(range(4))},
+    ["n == 2 * (x == 1) + (y == 1)"],
+    lambda s: s["n"],
+    lambda s: (s["x"], s["y"], s["n"]),
+)
+
+# the canonical parity fold (docs 11.23) under an objective: two optima.
+create(
+    "bool_xor_ties",
+    """var bool: x :: output_var;
+var bool: y :: output_var;
+var bool: b :: output_var;
+constraint bool_xor([x, y], b);
+solve maximize b;
+""",
+    {"x": [False, True], "y": [False, True], "b": [False, True]},
+    ["b == (x != y)"],
+    lambda s: 1 if s["b"] else 0,
+    lambda s: (s["x"], s["y"], s["b"]),
+)
+
+# a 2-D parameter matrix as an element array (docs 11.24), with the objective on
+# the read cell.
+create(
+    "param_matrix_element",
+    """array [1..2,1..2] of int: m = array2d(1,2,1,2,[1,2,3,4]);
+var 1..2: i :: output_var;
+var 1..2: j :: output_var;
+var 1..4: y :: output_var;
+constraint array_int_element2d_nonshifted(i, j, m, y);
+solve maximize y;
+""",
+    {"i": [1, 2], "j": [1, 2], "y": [1, 2, 3, 4]},
+    ["y == [[1, 2], [3, 4]][i - 1][j - 1]"],
+    lambda s: s["y"],
+    lambda s: (s["i"], s["j"], s["y"]),
 )
 
 create(

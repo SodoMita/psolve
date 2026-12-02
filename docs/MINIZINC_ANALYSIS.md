@@ -1838,6 +1838,30 @@ bare `sort`, `fzn_arg_sort` and `fzn_minimum` are not FlatZinc builtin names: th
 inventory's spellings (`fzn_sort`, `fzn_value_precede_int`, `array_int_minimum`)
 are the ones that exist, and they encode.
 
+### 11.27 The optimal-set gate now runs the new encodings through an objective
+
+`tools/fzn_allopt_verify.py` pins `-a` under an objective by hand: prove z\*,
+then re-solve with the objective fixed and enumerate -- so a missing or duplicated
+*optimum* fails, which a satisfaction gate cannot see.  It had no case for the
+set-array cardinality, the reified counts, the canonical Boolean folds or the
+parameter-matrix element, and a wrong objective is the worst failure mode (the
+11.20 bug was first seen as a three-element maximisation answering 2 instead of
+6).  Five cases were added (11 -> 16):
+
+* `set_card_array` -- `set_card([A, B], k)` maximised.  On `1e252ee` it maximises
+  **2 instead of 4** and prints four bogus "optimal" solutions, i.e. the array
+  reading through the objective;
+* `set_card_reif_ties` -- the reified form with six optima, so the enumeration
+  has to survive the reification columns rather than just find z\*;
+* `count_dup` -- `count_eq([x, x, y], 1, n)` maximised: positions, not distinct
+  variables;
+* `bool_xor_ties` -- the canonical parity fold with two optima;
+* `param_matrix_element` -- `m[i, j]` over a parameter matrix, maximising the
+  cell that is read.
+
+All five are answered correctly now; on `1e252ee` four of them fail (`WRONG=4`),
+three by declining and one by returning the wrong optimum.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
