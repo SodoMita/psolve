@@ -3563,7 +3563,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
            OR (r = 1); neutral pars drop out.  Previously par literals were
            silently skipped, leaving r unconstrained (e.g.
            array_bool_and([true,true],r) did not pin r = 1). */
-        Lin sum;memset(&sum,0,sizeof(sum));lin_term(&sum,r,0.0);
+        Lin sum;memset(&sum,0,sizeof(sum));
         int nvars=0, pin_r=-1;
         for(int i=0;i<narr;i++){
             if(arr[i].n==1&&arr[i].coef[0]==1.0&&arr[i].constant==0.0){lin_term(&sum,arr[i].idx[0],1.0);nvars++;}
@@ -3581,16 +3581,21 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         }
         if(is_and){
             for(int i=0;i<narr;i++){ if(arr[i].n==1){ Lin d;memset(&d,0,sizeof(d));lin_term(&d,r,1.0);lin_term(&d,arr[i].idx[0],-1.0);b_put(b,'<',0.0,&d);lin_free(&d);} }
-            /* r >= sum - (n-1)  =>  r - sum + (n-1) >= 0 */
+            /* r >= sum - (n-1)  =>  r - sum + (n-1) >= 0.  The subtraction has
+               to use the coefficients of `sum`: subtracting one per *entry*
+               under-counts a repeated element, and `array_bool_and([x, x], r)`
+               with x = 1 then left r free (r >= x - 1 instead of r >= 2x - 1).
+               The SAT lane's clause encoding hid that: it is exact for repeated
+               elements, and a pure-Boolean model never reaches this row. */
             Lin d2;memset(&d2,0,sizeof(d2));lin_term(&d2,r,1.0);
-            for(int i=0;i<sum.n;i++) if(sum.idx[i]!=r) lin_term(&d2,sum.idx[i],-1.0);
+            lin_into(&d2,&sum,-1.0);
             d2.constant = (double)(nvars-1);
             b_put(b,'>',0.0,&d2);
             lin_free(&d2);
         } else {
             for(int i=0;i<narr;i++){ if(arr[i].n==1){ Lin d;memset(&d,0,sizeof(d));lin_term(&d,r,1.0);lin_term(&d,arr[i].idx[0],-1.0);b_put(b,'>',0.0,&d);lin_free(&d);} }
             Lin d2;memset(&d2,0,sizeof(d2));lin_term(&d2,r,1.0);
-            for(int i=0;i<sum.n;i++) if(sum.idx[i]!=r) lin_term(&d2,sum.idx[i],-1.0);
+            lin_into(&d2,&sum,-1.0);      /* r <= sum, coefficients included */
             b_put(b,'<',0.0,&d2);
             lin_free(&d2);
         }

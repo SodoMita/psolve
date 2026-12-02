@@ -1775,6 +1775,39 @@ literal with shifted index sets, the constant-value pin and the infeasible
 constant, the bool and float matrices, and the whole `(i, j, y)` solution set
 against the table over random shapes.
 
+### 11.25 The conjunction row under-counted a repeated element
+
+`array_bool_and(x[], r)` wrote `r >= sum(x) - (n-1)` by subtracting **one per
+entry of the linear form** instead of the entry's coefficient.  With distinct
+elements every coefficient is 1 and the row is right; with a repeated one the
+form carries the multiplicity, so the subtraction under-counted:
+
+```
+var bool: x; var bool: r;
+constraint x = true;
+constraint array_bool_and([x, x], r);
+     before: r free -- two solutions, one of them violating r = x
+     after:  r = true
+```
+
+The row was `r >= x - 1` (vacuous) instead of `r >= 2x - 1`.  `lin_term`
+accumulates coefficients for a repeated index, which is what makes the
+coefficient the right thing to subtract; the loop that built the row read
+`sum.idx[i]` and ignored `sum.coef[i]`.  The disjunction had the same shape of
+error (`r <= sum` with unit coefficients) but stayed exact, because its
+per-element rows `r >= x_i` already pin the result.
+
+Why no gate caught it: a pure-Boolean model is answered by the SAT lane, whose
+clause encoding of `array_bool_and` is exact for repeated elements, so the row
+only ever ran when the model had a non-Boolean variable in it, and the generators
+that reach the CP lane use distinct variables.  `tools/fzn_bool_diff.py` covered
+the 3-argument binary form exhaustively but had no array cases at all; it now
+sweeps the canonical array forms (every mix of constants and variables over
+arrays of length 0..3, the deprecated aliases, the asserted `array_bool_xor`,
+longer parities at 6..10 elements -- which cross the SAT lane's 8-operand cap and
+hand the model to the CP fold -- and constant results), 496 -> 1492 models.  It
+reports the `[x, x]` case on the pre-change binary.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

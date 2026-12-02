@@ -894,6 +894,22 @@ def test_canonical_bool_folds() -> None:
                 expected.add(frozenset(d.items()))
             require(_bool_blocks(out) == expected and "==========" in out,
                     f"bool_{name} solution set:\n{body}{out}")
+    # a repeated element: `bool_and([x, x], r)` is `r = x`.  The sum row used to
+    # subtract one per *entry* of the (coefficient-merged) linear form, so with
+    # x = 1 it forced nothing and r came back free; the pure-Boolean model was
+    # answered by the SAT lane, whose clause encoding is exact, which is why the
+    # shape had gone unnoticed.  `tools/fzn_bool_diff.py` sweeps it now.
+    for op, expect in (("bool_and", "r = true;"), ("bool_or", "r = true;"),
+                       ("bool_xor", "r = false;")):
+        out = run_model("var bool: x :: output_var;\nvar bool: r :: output_var;\n"
+                        "constraint x = true;\n"
+                        f"constraint {op}([x, x], r);\nsolve satisfy;\n", "-a")
+        require(out.count("----------") == 1 and expect in out,
+                f"{op}([x, x], r) with x = true has one solution {expect}:\n{out}")
+    out = run_model("var bool: x :: output_var;\nvar bool: r :: output_var;\n"
+                    "constraint bool_and([x, true, x], r);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 2 and "r = false;" in out and "r = true;" in out,
+            f"bool_and([x, true, x], r) is r = x:\n{out}")
     # the binary 3-argument form still encodes
     out = run_model("var bool: b :: output_var;\n"
                     "constraint bool_and(true, false, b);\nsolve satisfy;\n")
