@@ -7466,18 +7466,30 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
             satc_rel2(&cnf,&a,&b,1/*!=*/,0);
             continue;
         }
-        if(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")){
+        /* Only the 3-argument binary form: with two arguments these names are the
+           array form further down, and failing here would decline the lane before
+           it is reached (`fail=1; break` ends the whole SAT attempt). */
+        if((!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor"))&&c->nargs>=3){
             SatOperand x,y,b;
             int op=!strcmp(p,"bool_and")?0:!strcmp(p,"bool_or")?1:2;
-            if(c->nargs<3||satc_operand((FZModel*)m,c->args[0],&x)!=0||
+            if(satc_operand((FZModel*)m,c->args[0],&x)!=0||
                satc_operand((FZModel*)m,c->args[1],&y)!=0||
                satc_operand((FZModel*)m,c->args[2],&b)!=0){fail=1;break;}
             satc_conn2(&cnf,&x,&y,&b,op);
             continue;
         }
-        if(!strcmp(p,"array_bool_and")||!strcmp(p,"array_bool_or")||!strcmp(p,"array_bool_xor")){
-            int isand=!strcmp(p,"array_bool_and"), isor=!strcmp(p,"array_bool_or");
-            if(c->nargs<(isor||isand?2:1)){fail=1;break;}   /* array_bool_xor has no result arg */
+        /* The canonical spellings `bool_and(xs, r)` / `bool_or(xs, r)` /
+           `bool_xor(xs, r)` are the same relations as the deprecated
+           `array_bool_*` aliases (the asserted one-argument form of
+           `array_bool_xor` has no canonical counterpart).  Without them a
+           pure-Boolean parity over more than a handful of operands fell through
+           to the CP fold and ran into the node cap under `-a`. */
+        if(!strcmp(p,"array_bool_and")||!strcmp(p,"array_bool_or")||!strcmp(p,"array_bool_xor")||
+           (c->nargs==2&&(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")))){
+            int canon=(c->nargs==2&&(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")));
+            int isand=!strcmp(p,"array_bool_and")||(canon&&!strcmp(p,"bool_and"));
+            int isor=!strcmp(p,"array_bool_or")||(canon&&!strcmp(p,"bool_or"));
+            if(c->nargs<((isor||isand||canon)?2:1)){fail=1;break;}  /* array_bool_xor: no result */
             Lin*arr=NULL;int an=0;
             if(fz_satc_empty_array(c->args[0])) an=0;
             else if(parse_array((FZModel*)m,c->args[0],&arr,&an)!=0){fail=1;break;}
@@ -7511,6 +7523,26 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
                 for(int i=0;i<k;i++) vals[i]=isor?0:1;
                 vals[k]=isor?1:0;                        /* OR: b==1 with no xs; AND: b==0 with all xs */
                 satc_forbid(&cnf,ops,vals,k+1);
+            } else if(canon){
+                /* bool_xor(xs, b): b <-> parity(xs), chained through auxiliary
+                   literals -- four clauses per operand, linear in the length, so
+                   no cap; the one-argument form below has to enumerate. */
+                SatOperand bb;
+                if(satc_operand((FZModel*)m,c->args[1],&bb)!=0){fail=1;break;}
+                if(k==0){
+                    SatOperand f; f.is_const=1; f.c=0; f.lit=0;
+                    satc_rel2(&cnf,&bb,&f,0,0);        /* parity of nothing: false */
+                } else if(k==1){
+                    satc_rel2(&cnf,&ops[0],&bb,0,0);
+                } else {
+                    SatOperand prev=ops[0];
+                    for(int i=1;i<k&&!fail;i++){
+                        SatOperand t; t.is_const=0; t.c=0; t.lit=satc_new_var(&cnf);
+                        satc_conn2(&cnf,&prev,&ops[i],&t,2);
+                        prev=t;
+                    }
+                    if(!fail)satc_rel2(&cnf,&prev,&bb,0,0);
+                }
             } else {
                 /* array_bool_xor(xs): odd parity.  Enumerated, so it is capped:
                    past the cap the lane declines and the CP engine answers. */

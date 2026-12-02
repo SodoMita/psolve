@@ -129,7 +129,7 @@ def main():
                 check_array(op, elems, 'r', adecl, anames); count += 1
     # Longer parities cross the SAT lane's 8-operand cap and hand the model to the
     # CP fold, so both encodings of the same relation are compared to one oracle.
-    for n in (6, 7, 8, 9, 10):
+    for n in (6, 7, 8, 9, 10, 12):
         for _ in range(3):
             elems = tuple(rng.choice(terms) for _ in range(n))
             check_array('bool_xor', elems, 'r', adecl, anames); count += 1

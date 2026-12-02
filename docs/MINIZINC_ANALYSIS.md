@@ -1862,6 +1862,68 @@ parameter-matrix element, and a wrong objective is the worst failure mode (the
 All five are answered correctly now; on `1e252ee` four of them fail (`WRONG=4`),
 three by declining and one by returning the wrong optimum.
 
+### 11.28 `fail=1` ended the SAT build: the canonical folds never reached the lane
+
+11.23 taught the CP encoders the canonical `bool_and/or/xor(xs, r)` spelling.
+The SAT lane (`fz_sat_try`, §12) has its own dispatch, and there the same names
+never arrived: its *binary* handler -- `bool_and`/`bool_or`/`bool_xor` with three
+arguments -- tested the name alone and failed a two-argument call:
+
+```c
+if(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")){
+    if(c->nargs<3){fail=1;break;}                 /* but 2 args is the array form */
+```
+
+With two arguments that is the canonical array form, and `fail=1` abandons the
+whole CNF build, so the array case further down the dispatch was never reached:
+the lane was dead for every pure-Boolean model that used the canonical spelling
+and `fz_cp_try` answered instead.  Nothing was ever *wrong* -- CP has the exact
+fold (11.23), which is why every satisfaction gate stayed green -- what was lost
+was the lane.  The CP fold is linear, its *search* is not, and under `-a` that
+search runs into the node cap:
+
+| `bool_xor(xs, b)`, `b = true` | before (`b58ebfd`) | after |
+| --- | --- | --- |
+| k = 10 | 512 blocks, CP fold (`intVariables=20`) | 512 blocks, `intVariables=11` |
+| k = 12 | 2048 blocks, CP | 2048 blocks, `intVariables=13` |
+| k = 13 | 4096 blocks, CP | 4096 blocks, `intVariables=14` |
+| k = 14 | **0 blocks, `=====UNKNOWN=====`**, ~45 s | 8192 blocks, 0.11 s |
+| k = 16 | **0 blocks, `=====UNKNOWN=====`** | 32768 blocks, 0.74 s |
+| k = 18 | -- | 131072 blocks, 7.9 s |
+
+(pre-fix stderr: `search truncated after 200000 nodes (node limit 200000, time
+limit 0 ms): no proven verdict`.)  The boundary is the CP node budget, not the
+model: k = 13 squeaks through, k = 14 does not.  `%%mzn-stat: intVariables` names
+the lane -- the SAT lane encodes exactly the model's own variables (`k + 1`), the
+CP fold one auxiliary column per element (`2k`).
+
+The fix is two lines plus the encoding: the binary handler is guarded with
+`&& c->nargs>=3`, the array case accepts the canonical names as well as the
+deprecated `array_bool_*` aliases, and the parity fold gets a linear CNF -- one
+fresh auxiliary per operand, `t = prev xor xs[i]` through the same four rows as
+the binary `bool_xor` (`satc_conn2`), then a single `satc_rel2` to the result --
+so it needs no enumeration and is not subject to `SATC_XORCAP`.  The asserted
+one-argument `array_bool_xor(xs)` keeps its enumeration and its cap (past the cap
+the lane declines and CP answers; k = 14 there was already 8192 blocks).
+
+The degenerate folds keep the FlatZinc semantics and are checked on both lanes:
+`bool_xor([], b)` is `b = false` (`satc_rel2(bb, false)`), `bool_and([], b)` is
+`b = true`, `bool_or([], b)` is `b = false`, `bool_xor([v], b)` is `b = v`, and
+`bool_xor([], b)` together with `b = true` is UNSATISFIABLE -- not UNKNOWN.
+
+The gate is `tools/fzn_sat_lane_verify.py` (21 cases in `test.sh`), all
+brute-forced: the parity folds k = 10..14, the free-result parity, the pinned
+`bool_and`/`bool_or` folds in both polarities, a constant result for each of the
+three names (the non-reified side of `satc_rel2`), the empty and single-operand
+folds, and a parity with a non-Boolean companion variable so the CP lane keeps
+its own case.  It also requires the lane itself: `intVariables` must equal the
+model's variable count, so a decline to CP fails even where CP gets the right
+answer.  Discriminating: on `b58ebfd` it reports 7 wrong (`parity_xor_10..14`,
+`xor_free_4` and `xor_const_true` answered through the CP fold, with
+`parity_xor_14` still 0 blocks / UNKNOWN after 51 s); the fixed binary passes all
+21 in 0.6 s, and clean under ASan+UBSan.
+`tools/fzn_bool_diff.py` gains the twelve-operand parity (1492 -> 1498 models).
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
@@ -1869,7 +1931,9 @@ three by declining and one by returning the wrong optimum.
 minimisation, LBD restarts, tiered clause-DB reduction) and `fz_sat_try` routes
 every pure Boolean model to it -- all decision variables Boolean, every
 constraint one of `bool_clause`, `bool_clause_reif`, `bool_not`,
-`bool_and/or/xor`, `array_bool_and/or/xor`, `bool_eq/ne/le/lt/ge/gt` (and their
+`bool_and/or/xor` in both the three-operand form and the canonical array form
+`bool_and/or/xor(xs, r)` (§11.28), `array_bool_and/or/xor`,
+`bool_eq/ne/le/lt/ge/gt` (and their
 `_reif` forms, plus the `int_*` comparisons when every variable is Boolean, and
 `bool_lin_*`/`int_lin_*` rows with their `_reif`/`_imp` forms -- so a `sum` over
 Booleans no longer drops the model out of the lane), and `solve satisfy` --

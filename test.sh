@@ -568,13 +568,28 @@ fi
 python3 tools/fzn_output_check.py 2000 20260815 8 || { echo "fzn_output_check: FAIL"; exit 1; }
 
 # `-a` under an objective enumerates every OPTIMAL solution (two-phase: prove z*,
-# then re-solve with the objective pinned and enumerate).  Eleven hand-written
-# models whose encodings introduce auxiliaries -- element selectors (int and
-# var), reification, table supports, set-domain membership, bool2int,
-# cumulative/disjunctive literals, linear ties, and an infeasible model -- each
-# compared against its own brute force (projective equality on the optimal set).
-# Discriminating: on the pre-change binary 8/11 cases fail.
+# then re-solve with the objective pinned and enumerate).  Sixteen hand-written
+# models whose encodings introduce auxiliaries -- element selectors (int, var and
+# 2-D param), reification, table supports, set-domain membership, bool2int,
+# duplicate array entries, cumulative/disjunctive literals, linear and parity ties
+# -- each compared against its own brute force (projective equality on the
+# optimal set).  Discriminating: 4 of the 16 fail on 1e252ee (three declines plus
+# an optimum of 2 where the answer is 4).
 python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; }
+# The Boolean SAT lane has to carry the canonical array folds
+# `bool_and/or/xor(xs, b)` -- NOT only the deprecated `array_bool_*` aliases.
+# Regression (docs/MINIZINC_ANALYSIS.md 11.28): the lane's binary handler matched
+# the bare name with nargs == 2 and set fail=1, which aborts the whole CNF build,
+# so every canonical fold in a pure-Boolean model lost the lane and the CP fold
+# answered instead.  Up to 13 operands that is invisible (CP finishes); at 14 the
+# CP search hits its 200000-node budget and `-a` prints `=====UNKNOWN=====` after
+# ~45 s instead of the 8192 parity solutions.  Each case is brute-forced here,
+# including the k = 0/1 degenerate folds, a constant result, and a non-Boolean
+# companion variable; the %%mzn-stat: intVariables line must also equal the
+# model's own variable count, so a fallback to the CP fold fails the case even
+# where CP answers correctly.  Discriminating: 7 of the 21 cases fail on
+# b58ebfd (parity_xor_14 with 0 blocks / UNKNOWN after 51 s among them).
+python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit 1; }
 
 # orbit_len global (procstates 16-bit automaton, docs/PROCSTATES.md):
 # 8 pins (incl. honest-decline on oversized index tables), the real
