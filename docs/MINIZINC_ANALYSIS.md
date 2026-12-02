@@ -1602,6 +1602,80 @@ than assumed: `float_lt(x, 0.5)`, `float_ne(x, 0.5)`, `floor(x, i)`,
 `float_eq_reif(x, 0.5, b)` and `float_lin_lt([1.0], [x], 0.5)` all answer
 UNKNOWN naming the predicate.
 
+### 11.20 `set_card` of a set *array* counted one element (wrong answers)
+
+`fzn_set_card` takes a set argument, and `fz_set_arg` happily hands back an
+array of sets -- `set_card(s, k)` on `array [1..3] of var set of 1..3: s` is
+legal FlatZinc.  The encoder added `|s[0]|` and stopped, so every model that
+used a set array with `set_card` got an answer of the wrong model:
+
+```
+array [1..2] of var set of 1..2: s :: output_array([1..2]);
+var int: k :: output_var;
+constraint set_in(1, s[1]); constraint set_in(1, s[2]);
+constraint set_card(s, k);
+solve satisfy;
+     before: k = 1;      (the sum of the cardinalities is 2)
+     after:  k = 2;
+```
+
+A three-element maximisation is the same bug with more room: the objective came
+back 2 instead of 6.  The fix is the reading MiniZinc itself gives the argument
+(`sum(i)(card(s[i]))`): the linear form sums the membership columns of *every*
+element, not just the first.  `set_card_reif(s, k, b)` is now encoded as well --
+`b <-> sum(card(s[i])) = k`, the linear-cardinality expression through
+`add_int_reif` -- so the reified form no longer takes a model to UNKNOWN, and
+`b = false` together with `set_card(s, 2)` is correctly UNSATISFIABLE.
+
+The bug survived because the tool that should have caught it encoded the bug:
+`test_set_array_elements` asserted `set_card(s, 1)` beside a model whose two
+sets both contain 1 -- MiniZinc regenerates that expectation from the old
+answer, so the test agreed with the encoder, and both were wrong.  The line is
+now `set_card(s, 2)`, and `test_set_card_of_an_array_is_a_sum` pins the array
+sum, the elementary cards adding up, the maximised sum, the reified truth value,
+the `-a` partition (1 true / 3 false) and the UNSAT case.
+
+### 11.21 Reified counts: `count_*_reif` and `among_reif`
+
+The plain `count_eq(x, v, n)` family was exact but its reified counterparts all
+declined:
+
+```
+constraint count_eq_reif([1, 1, 2], 1, 2, b);   before: =====UNKNOWN=====
+                                               after:  b = true;
+constraint among_reif([1, 2, 3], {1, 3}, 2, b); before: =====UNKNOWN=====
+                                               after:  b = true;
+```
+
+Both are the same object: a sum of 0/1 selectors (`x_i = v` resp. `x_i in S` --
+the selectors the plain forms already build) and an integer relation on that sum.
+`add_int_reif` is exactly the reification `int_lin_*_reif` uses, so `b <-> sum
+rel n` for all six relations; `count_le_reif`/`count_ge_reif` and
+`count_leq_reif`/`count_geq_reif` are accepted as the same predicate, as the
+plain forms already did.
+
+The Boolean argument no longer has to be a bare variable.  A constant or an
+affine Boolean expression (`1 - b`) gets a fresh 0/1 column pinned to it
+(`r - b_expr = 0`), which is exact and turns the constant-only shapes into
+decisions instead of declines:
+
+```
+constraint count_ne_reif([1, 1, 3], 1, 1, true);        =====UNSATISFIABLE=====
+constraint count_eq_reif([1, 1, 2], 1, 3, false);       ----------  (SAT)
+constraint among_reif([1, 3, 4], {1, 3}, 2, false);     =====UNSATISFIABLE=====
+var set of 1..3: S; set_eq(S, 1..2);
+constraint set_card_reif(S, 2, false);                  =====UNSATISFIABLE=====
+```
+
+`fzn_const_verify` grew nine of these (`count_eq_reif_true`,
+`count_eq_reif_false`, `count_eq_reif_false_ok`, `count_gt_reif_false`,
+`count_ne_reif_true`, `among_reif_true`, `among_reif_false`,
+`set_card_reif_true`, `set_card_reif_false`); the table went 30 -> 39 exact and
+the pre-change binary answers 9 of them UNKNOWN.  `test_reified_count_and_among`
+does more than spot-check: it compares the whole solution set printed by `-a`
+against brute force for all nine spellings and for `among_reif` over random
+variable arrays.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

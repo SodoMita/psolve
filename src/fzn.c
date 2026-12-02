@@ -1658,6 +1658,24 @@ static int add_int_reif(Builder*b,const Lin*d,int r,int which)
     return -1;
 }
 
+/* A reified predicate needs a 0/1 *column* for its Boolean argument.  A plain
+   variable serves directly; a constant or an affine boolean expression (`1 - b`)
+   gets a fresh column pinned to it, which keeps the encoding exact and lets the
+   constant-only shapes be decided instead of declining. */
+static int fz_bool_col(Builder*b,const Lin*bl,int*out)
+{
+    int r=-1;
+    if(lin_unit_var(bl,&r)==0){*out=r;return 0;}
+    r=b_newvar(b,0.0,1.0);
+    Lin pin;memset(&pin,0,sizeof(pin));
+    lin_term(&pin,r,1.0);
+    lin_into(&pin,bl,-1.0);
+    b_put(b,'=',0.0,&pin);
+    lin_free(&pin);
+    *out=r;
+    return 0;
+}
+
 /* Half-reification r => (d rel 0) for an integer-valued d. */
 static int add_int_imp(Builder*b,const Lin*d,int r,int which)
 {
@@ -4628,7 +4646,9 @@ reg_done:
     if(strcmp(p,"fzn_count_eq")==0||strcmp(p,"fzn_among_eq")==0||
        strcmp(p,"count_eq")==0||strcmp(p,"count")==0||strcmp(p,"fzn_count")==0||
        strcmp(p,"count_leq")==0||strcmp(p,"fzn_count_leq")==0||
+       strcmp(p,"count_le")==0||strcmp(p,"fzn_count_le")==0||
        strcmp(p,"count_geq")==0||strcmp(p,"fzn_count_geq")==0||
+       strcmp(p,"count_ge")==0||strcmp(p,"fzn_count_ge")==0||
        strcmp(p,"count_lt")==0||strcmp(p,"fzn_count_lt")==0||
        strcmp(p,"count_gt")==0||strcmp(p,"fzn_count_gt")==0||
        strcmp(p,"count_ne")==0||strcmp(p,"count_neq")==0||strcmp(p,"fzn_count_ne")==0||
@@ -4652,9 +4672,11 @@ reg_done:
         Lin s;memset(&s,0,sizeof(s));
         for(int i=0;i<narr;i++) lin_term(&s,bs[i],1.0);
         lin_into(&s,&nl,-1.0);
-        if(strcmp(p,"count_leq")==0||strcmp(p,"fzn_count_leq")==0){
+        if(strcmp(p,"count_leq")==0||strcmp(p,"fzn_count_leq")==0||
+           strcmp(p,"count_le")==0||strcmp(p,"fzn_count_le")==0){
             b_put(b,'<',0.0,&s);
-        } else if(strcmp(p,"count_geq")==0||strcmp(p,"fzn_count_geq")==0){
+        } else if(strcmp(p,"count_geq")==0||strcmp(p,"fzn_count_geq")==0||
+                  strcmp(p,"count_ge")==0||strcmp(p,"fzn_count_ge")==0){
             b_put(b,'>',0.0,&s);
         } else if(strcmp(p,"count_lt")==0||strcmp(p,"fzn_count_lt")==0){
             b_put(b,'<',-1.0,&s);
@@ -4668,6 +4690,44 @@ reg_done:
         lin_free(&s);psolve_free(bs);free_lins(arr,narr);lin_free(&vl);lin_free(&nl);
         return 0;
     }
+    /* count_{eq,ne,leq,lt,geq,gt}_reif(x[], v, n, b):  b <-> (|{i: x_i = v}| rel n).
+       The selectors are the same exact 0/1 reifications the plain form uses; the
+       *integer* relation on their sum is then reified with add_int_reif, which is
+       the textbook big-M encoding for an integer-valued expression.  The whole
+       family used to decline, so a model whose only constraint was a reified
+       count answered UNKNOWN. */
+    {
+        int which=-1;
+        if(strstr(p,"count")&&strstr(p,"_reif")){
+            /* both spellings occur in the wild: count_le_reif / count_leq_reif */
+            if(strstr(p,"count_eq_reif"))which=0;
+            else if(strstr(p,"count_neq_reif")||strstr(p,"count_ne_reif"))which=5;
+            else if(strstr(p,"count_leq_reif")||strstr(p,"count_le_reif"))which=1;
+            else if(strstr(p,"count_lt_reif"))which=2;
+            else if(strstr(p,"count_geq_reif")||strstr(p,"count_ge_reif"))which=3;
+            else if(strstr(p,"count_gt_reif"))which=4;
+        }
+        if(which>=0){
+            if(c->nargs<4)return -1;
+            Lin*arr;int narr;
+            if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
+            Lin vl;if(parse_lin(m,c->args[1],&vl)!=0){free_lins(arr,narr);return -1;}
+            Lin nl;if(parse_lin(m,c->args[2],&nl)!=0){free_lins(arr,narr);lin_free(&vl);return -1;}
+            Lin bl;if(parse_lin(m,c->args[3],&bl)!=0){free_lins(arr,narr);lin_free(&vl);lin_free(&nl);return -1;}
+            int r=-1;
+            fz_bool_col(b,&bl,&r);
+            int *bs=NULL;
+            int rr=fz_eq_sel(b,arr,narr,&vl,&bs);
+            if(rr!=0){lin_free(&bl);lin_free(&vl);lin_free(&nl);free_lins(arr,narr);return rr<0?-1:1;}
+            Lin sm;memset(&sm,0,sizeof(sm));
+            for(int i=0;i<narr;i++)lin_term(&sm,bs[i],1.0);
+            lin_into(&sm,&nl,-1.0);
+            int r2=add_int_reif(b,&sm,r,which);
+            lin_free(&sm);psolve_free(bs);lin_free(&bl);lin_free(&vl);lin_free(&nl);free_lins(arr,narr);
+            return r2;
+        }
+    }
+
     /* ===== Phase 11.2 wave 2: stdlib globals that reach FlatZinc as builtins ===== */
     /* at_most/at_least/exactly(n, x[], v) [+ _reif(n, x[], v, b)].
        Exactly the count family with swapped leading argument. */
@@ -5358,6 +5418,31 @@ reg_done:
     }
 
     /* among(n, x[], V) / fzn_among(n, x[], V): exactly n of x take values in set V. */
+    /* among_reif(x[], S, n, b):  b <-> (|{i: x_i in S}| = n).  Membership
+       selectors (fz_in_sel) and the reified integer relation on their sum, the
+       same construction as the reified count family. */
+    if(strcmp(p,"among_reif")==0||strcmp(p,"fzn_among_reif")==0){
+        if(c->nargs<4)return -1;
+        Lin*arr;int narr;
+        if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
+        int is_range=0;long rlo=0,rhi=0;long*vals=NULL;int nvals=0;
+        if(fz_parse_int_set(c->args[1],FZ_MAX_SET_ENUM,&is_range,&rlo,&rhi,&vals,&nvals)!=0){
+            free_lins(arr,narr);return 1;
+        }
+        Lin nl;if(parse_lin(m,c->args[2],&nl)!=0){psolve_free(vals);free_lins(arr,narr);return -1;}
+        Lin bl;if(parse_lin(m,c->args[3],&bl)!=0){psolve_free(vals);lin_free(&nl);free_lins(arr,narr);return -1;}
+        int r=-1;
+        fz_bool_col(b,&bl,&r);
+        int *bs=NULL;
+        int rr=fz_in_sel(b,arr,narr,is_range,rlo,rhi,vals,nvals,&bs);
+        if(rr!=0){lin_free(&bl);lin_free(&nl);psolve_free(vals);free_lins(arr,narr);return rr<0?-1:1;}
+        Lin sm;memset(&sm,0,sizeof(sm));
+        for(int i=0;i<narr;i++)lin_term(&sm,bs[i],1.0);
+        lin_into(&sm,&nl,-1.0);
+        int r2=add_int_reif(b,&sm,r,0);
+        lin_free(&sm);psolve_free(bs);lin_free(&bl);lin_free(&nl);psolve_free(vals);free_lins(arr,narr);
+        return r2;
+    }
     if(strcmp(p,"among")==0||strcmp(p,"fzn_among")==0||strcmp(p,"among_eq")==0){
         if(c->nargs<3)return -1;
         Lin nl; if(parse_lin(m,c->args[0],&nl)!=0)return -1;

@@ -734,12 +734,150 @@ def test_set_array_elements() -> None:
                     "var set of 1..3: u :: output_var;\n"
                     "constraint set_union(s[1], s[2], u);\n"
                     "constraint set_in(1, s[1]);\nconstraint set_in(2, s[2]);\n"
-                    "constraint set_card(s, 1);\nsolve satisfy;\n")
+                    "constraint set_card(s, 2);\nsolve satisfy;\n")
     require("u = {1, 2};" in out, f"set_union over elements: {out}")
     rc, out, err = run_model_full("array [1..2] of var set of 1..3: s :: output_array([1..2]);\n"
                                   "constraint set_card(s[3], 2);\nsolve satisfy;\n")
     require(rc == 0 and "=====UNKNOWN=====" in out and "set_card" in err,
             f"an out-of-range set subscript was not declined by name: {out} {err!r}")
+
+
+def _reif_blocks(out: str):
+    """(x tuple, b) for every block of an `x = array1d(.., [..]); b = ..;` model."""
+    blocks = set()
+    for blk in out.split("----------"):
+        m = re.search(r"x = array1d\(1\.\.\d+, \[([^\]]*)\]\);", blk)
+        b = re.search(r"^b = (true|false);$", blk, re.M)
+        if m and b:
+            blocks.add((tuple(int(v) for v in m.group(1).split(",")), b.group(1) == "true"))
+    return blocks
+
+
+def test_reified_count_and_among() -> None:
+    """`count_*_reif` and `among_reif`: b <-> (count rel n).
+
+    Both families declined entirely, so a model whose only constraint reified a
+    count answered UNKNOWN.  The encoding reuses the machinery that already
+    exists: exact 0/1 selectors for `x_i = v` (or `x_i in S`), the integer sum
+    of those selectors, and `add_int_reif` for the relation on the sum -- the
+    same big-M reification `int_lin_*_reif` uses.  Checked against brute force
+    over the whole solution set, not just a witness.
+    """
+    cmp = {"eq": lambda c, k: c == k, "ne": lambda c, k: c != k,
+           "lt": lambda c, k: c < k, "le": lambda c, k: c <= k,
+           "ge": lambda c, k: c >= k, "gt": lambda c, k: c > k}
+    base_of = {"eq": "eq", "ne": "ne", "neq": "ne", "le": "le", "leq": "le",
+               "lt": "lt", "ge": "ge", "geq": "ge", "gt": "gt"}
+    # constants first: the truth value is a number
+    for op, k, want in (("eq", 2, True), ("eq", 3, False), ("neq", 1, True),
+                        ("neq", 2, False), ("lt", 3, True), ("lt", 2, False),
+                        ("leq", 2, True), ("gt", 1, True), ("geq", 3, False)):
+        out = run_model("var bool: b :: output_var;\n"
+                        f"constraint count_{op}_reif([1, 1, 2], 1, {k}, b);\n"
+                        "solve satisfy;\n")
+        require(f"b = {'true' if want else 'false'};" in out,
+                f"count_{op}_reif([1,1,2], 1, {k}) is {want}:\n{out}")
+    # the other spelling of le/ge must behave the same
+    for name, k, want in (("le", 2, True), ("ge", 2, True), ("le", 1, False)):
+        out = run_model("var bool: b :: output_var;\n"
+                        f"constraint count_{name}_reif([1, 1, 2], 1, {k}, b);\n"
+                        "solve satisfy;\n")
+        require(f"b = {'true' if want else 'false'};" in out,
+                f"count_{name}_reif([1,1,2], 1, {k}) is {want}:\n{out}")
+    out = run_model("var bool: b :: output_var;\n"
+                    "constraint among_reif([1, 2, 3], {1, 3}, 2, b);\n"
+                    "solve satisfy;\n")
+    require("b = true;" in out, f"among_reif over constants: {out}")
+
+    # variables: the whole solution set against brute force
+    rng = random.Random(20261125)
+    for op in ("eq", "ne", "neq", "le", "leq", "lt", "ge", "geq", "gt"):
+        base = base_of[op]
+        n = rng.randint(1, 3)
+        hi = rng.choice([2, 2, 3])
+        v = rng.randint(1, hi)
+        k = rng.randint(0, n)
+        body = ("array [1..%d] of var 1..%d: x :: output_array([1..%d]);\n"
+                "var bool: b :: output_var;\n"
+                "constraint count_%s_reif(x, %d, %d, b);\nsolve satisfy;\n"
+                % (n, hi, n, op, v, k))
+        out = run_model(body, "-a")
+        expected = {(xs, cmp[base](sum(1 for q in xs if q == v), k))
+                    for xs in itertools.product(range(1, hi + 1), repeat=n)}
+        require(_reif_blocks(out) == expected and "==========" in out,
+                f"count_{op}_reif(x, {v}, {k}) solution set:\n{body}{out}")
+    for _ in range(6):
+        n = rng.randint(1, 3)
+        hi = rng.choice([2, 3])
+        S = sorted(rng.sample(range(1, hi + 1), rng.randint(1, hi)))
+        k = rng.randint(0, n)
+        body = ("array [1..%d] of var 1..%d: x :: output_array([1..%d]);\n"
+                "var bool: b :: output_var;\n"
+                "constraint among_reif(x, {%s}, %d, b);\nsolve satisfy;\n"
+                % (n, hi, n, ", ".join(map(str, S)), k))
+        out = run_model(body, "-a")
+        expected = {(xs, sum(1 for q in xs if q in S) == k)
+                    for xs in itertools.product(range(1, hi + 1), repeat=n)}
+        require(_reif_blocks(out) == expected and "==========" in out,
+                f"among_reif(x, {S}, {k}) solution set:\n{body}{out}")
+
+
+def test_set_card_of_an_array_is_a_sum() -> None:
+    """`set_card` over an array counts every element, not the first one.
+
+    FlatZinc's `set_card` takes a single set, so an array argument is
+    hand-written; counting element 0 alone (what the encoder did) answered
+
+        array [1..2] of var set of 1..2: s;  set_in(1, s[1]); set_in(1, s[2]);
+        constraint set_card(s, k);
+        before: s = [{1}, {1}];  k = 1;        # the true cardinality sum is 2
+        after:  s = [{1}, {1}];  k = 2;
+
+    and it maximised three 2-element universes at 2 instead of 6.  The only
+    sensible reading of an array argument is MiniZinc's `sum(card(s[i]))`.
+    """
+    out = run_model("array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+                    "var 0..4: k :: output_var;\n"
+                    "constraint set_card(s, k);\n"
+                    "constraint set_in(1, s[1]);\nconstraint set_in(1, s[2]);\n"
+                    "solve satisfy;\n")
+    require("k = 2;" in out, f"set_card over an array counted one element: {out}")
+    # the first element empty, the second full: the sum is 2, not 0
+    out = run_model("array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+                    "var 0..4: k :: output_var;\n"
+                    "constraint set_card(s, k);\n"
+                    "constraint set_card(s[1], 0);\n"
+                    "constraint set_card(s[2], 2);\nsolve satisfy;\n")
+    require("k = 2;" in out, f"elementary cardinalities do not add up: {out}")
+    # a maximised array: every cell can be full
+    out = run_model("array [1..3] of var set of 1..2: s :: output_array([1..3]);\n"
+                    "var 0..6: k :: output_var;\n"
+                    "constraint set_card(s, k);\nsolve maximize k;\n")
+    require("k = 6;" in out and "objective=6" in out,
+            f"a maximised cardinality sum stopped short: {out}")
+    # set_card_reif: the same integer expression, reified
+    out = run_model("array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+                    "var bool: b :: output_var;\n"
+                    "constraint set_in(1, s[1]);\nconstraint set_in(2, s[2]);\n"
+                    "constraint set_card_reif(s, 2, b);\nsolve satisfy;\n")
+    require("s = array1d(1..2, [{1}, {2}]);" in out and "b = true;" in out,
+            f"set_card_reif over an array: {out}")
+    # ... and its two directions over the whole enumeration
+    out = run_model("array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+                    "var bool: b :: output_var;\n"
+                    "constraint set_in(1, s[1]);\nconstraint set_in(2, s[2]);\n"
+                    "constraint set_card_reif(s, 2, b);\nsolve satisfy;\n", "-a")
+    require(out.count("b = true;") == 1 and out.count("b = false;") == 3
+            and "==========" in out,
+            f"set_card_reif enumeration: {out.count('b = true;')} true, "
+            f"{out.count('b = false;')} false\n{out}")
+    rc, out, err = run_model_full("var set of 1..3: S :: output_var;\n"
+                                  "var bool: b :: output_var;\n"
+                                  "constraint set_card_reif(S, 2, b);\n"
+                                  "constraint b = false;\n"
+                                  "constraint set_card(S, 2);\nsolve satisfy;\n")
+    require("=====UNSATISFIABLE=====" in out,
+            f"b = false with |S| = 2 must be UNSATISFIABLE: {out}")
 
 
 def test_two_dimensional_arrays() -> None:
@@ -2336,6 +2474,8 @@ def main() -> int:
         test_declaration_indices_and_honest_unknown()
         test_empty_array_declaration()
         test_set_array_elements()
+        test_set_card_of_an_array_is_a_sum()
+        test_reified_count_and_among()
         test_two_dimensional_arrays()
         test_two_dimensional_enumeration_differential()
         test_unknown_always_explains()

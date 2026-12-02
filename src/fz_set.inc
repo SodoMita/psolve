@@ -553,12 +553,38 @@ static int fz_set_try(FZModel*m,Builder*b,FZConstr*c)
         if(c->nargs<2)return -1;
         FZSetArr S;if(fz_set_arg(m,c->args[0],&S)!=0)return 1;
         Lin k;if(parse_lin(m,c->args[1],&k)!=0){fz_set_arr_free(&S);return -1;}
+        /* Every element of the argument counts.  FlatZinc's `set_card` takes a
+           single set, so an array here is hand-written; the only sensible
+           reading is MiniZinc's `sum(card(s[i]))`, and counting element 0 alone
+           (what this did) answered `s = [{1},{1}]` with `k = 1` -- an answer
+           that violates the model on disk -- and maximised a 3-element array at
+           2 instead of 6. */
         Lin r;memset(&r,0,sizeof(r));
-        for(int v=0;v<S.el[0].vw;v++)fz_set_add(&r,&S.el[0],S.el[0].lo+v,1.0);
+        for(int e=0;e<S.n;e++)
+            for(int v=0;v<S.el[e].vw;v++)fz_set_add(&r,&S.el[e],S.el[e].lo+v,1.0);
         lin_into(&r,&k,-1.0);
         b_put(b,'=',0.0,&r);
         lin_free(&r);lin_free(&k);fz_set_arr_free(&S);
         return 0;
+    }
+    /* set_card_reif(s, k, b): b <-> (|s| = k).  The cardinality expression is
+       an integer linear form over the membership columns, so the reification is
+       the textbook one (add_int_reif) -- exact, and the whole predicate used to
+       decline. */
+    if(!strcmp(p,"set_card_reif")||!strcmp(p,"fzn_set_card_reif")){
+        if(c->nargs<3)return -1;
+        FZSetArr S;if(fz_set_arg(m,c->args[0],&S)!=0)return 1;
+        Lin k;if(parse_lin(m,c->args[1],&k)!=0){fz_set_arr_free(&S);return -1;}
+        Lin bl;if(parse_lin(m,c->args[2],&bl)!=0){lin_free(&k);fz_set_arr_free(&S);return -1;}
+        int r=-1;
+        fz_bool_col(b,&bl,&r);
+        Lin d;memset(&d,0,sizeof(d));
+        for(int e=0;e<S.n;e++)
+            for(int v=0;v<S.el[e].vw;v++)fz_set_add(&d,&S.el[e],S.el[e].lo+v,1.0);
+        lin_into(&d,&k,-1.0);
+        int rr=add_int_reif(b,&d,r,0);
+        lin_free(&d);lin_free(&bl);lin_free(&k);fz_set_arr_free(&S);
+        return rr;
     }
     if(!strcmp(p,"set_in")||!strcmp(p,"fzn_set_in")||!strcmp(p,"int_in")||!strcmp(p,"fzn_int_in")||
        !strcmp(p,"set_in_reif")||!strcmp(p,"fzn_set_in_reif")||
