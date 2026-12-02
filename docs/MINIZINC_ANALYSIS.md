@@ -1740,6 +1740,41 @@ the empty folds, the two "a constant decides the fold, the variable stays free"
 cases, the cancelled-parity case, the binary form, and the whole `-a` solution set
 against brute force over random models mixing constants and variables.
 
+### 11.24 A parameter matrix as an element array: routing, not encoding
+
+`array_*_element2d_nonshifted` was routed to its encoder only under the
+`array_var_*` names, so the shape MiniZinc writes for a cost table -- `m[i, j]`
+with a 2-D *parameter* array -- declined even though the encoder already folds a
+fully constant cell array into a single row:
+
+```
+array [1..2,1..2] of int: m = array2d(1,2,1,2,[1,2,3,4]);
+constraint array_int_element2d_nonshifted(i, j, m, y);
+     before: =====UNKNOWN=====
+     after:  4 solutions over -a, m[2,2] = 4
+```
+
+The encoder needed nothing: the selection rows are the same whether the cells are
+variables, constants, or a mixture, so the fix is the three parameter spellings
+(`array_int_`, `array_bool_`, `array_float_element2d_nonshifted`) in the
+dispatch.  A constant value now pins the index pair (`m[2,1] = 3`, so a constant
+`4` is UNSATISFIABLE) and the index sets need not start at 1 (`[2..3, 5..6]`).
+
+Two false leads worth recording.  The first probes used the *printer's* spelling
+on input, `array2d(1..2, 1..2, [..])`, which the reader does not accept -- its
+literal form is the FlatZinc one, `array2d(l1,u1,l2,u2,[..])`; the solver printed
+"cannot be encoded" for what was in fact a malformed argument, and the diagnostic
+is about the predicate, not the argument.  The second was a belief that the
+parameter *declaration* loses its second extent: it does not, `[1..2,1..2]` sets
+it, and the name path resolves through it.
+
+`fzn_const_verify` gained three cases (`elem2d_par_const_ok`, `_bad`,
+`elem2d_par_index_only`; table 48 -> 51, the pre-change binary answers all three
+UNKNOWN) and `test_parameter_matrix_element` pins the named matrix, the inline
+literal with shifted index sets, the constant-value pin and the infeasible
+constant, the bool and float matrices, and the whole `(i, j, y)` solution set
+against the table over random shapes.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

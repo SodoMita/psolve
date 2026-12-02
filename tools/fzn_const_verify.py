@@ -198,6 +198,19 @@ CONST_CASES = [
      "UNSAT", "floor(-0.25) = -1 is outside 0..2"),
     ("ceil_const", "var 0..2: i :: output_var;\nconstraint ceil(0.25, i);",
      "SAT", "ceil(0.25) = 1 is inside 0..2"),
+    ("elem2d_par_const_ok",
+     "array [1..2,1..2] of int: m = array2d(1,2,1,2,[1,2,3,4]);\n"
+     "constraint array_int_element2d_nonshifted(2, 1, m, 3);",
+     "SAT", "m[2,1] is 3, and both indices are fixed"),
+    ("elem2d_par_const_bad",
+     "array [1..2,1..2] of int: m = array2d(1,2,1,2,[1,2,3,4]);\n"
+     "constraint array_int_element2d_nonshifted(2, 1, m, 4);",
+     "UNSAT", "m[2,1] is 3, so a constant 4 is infeasible"),
+    ("elem2d_par_index_only",
+     "array [2..3,5..6] of int: m = array2d(2,3,5,6,[7,8,9,10]);\n"
+     "var 7..10: y :: output_var;\n"
+     "constraint array_int_element2d_nonshifted(3, 6, m, y);",
+     "SAT", "shifted index sets: m[3,6] is 10"),
     ("bool_and_array_true", "constraint bool_and([true, true, true], true);",
      "SAT", "the canonical fold over a constant array"),
     ("bool_and_array_false", "constraint bool_and([true, false], true);",

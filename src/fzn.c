@@ -3209,8 +3209,11 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
     /* 2-D element with the array's own index sets (both dimensions); the 1-D
        branch below assumes a 1-based first index and cannot express it. */
     if(strcmp(p,"array_var_int_element2d_nonshifted")==0||
+       strcmp(p,"array_int_element2d_nonshifted")==0||
        strcmp(p,"array_var_bool_element2d_nonshifted")==0||
-       strcmp(p,"array_var_float_element2d_nonshifted")==0)
+       strcmp(p,"array_bool_element2d_nonshifted")==0||
+       strcmp(p,"array_var_float_element2d_nonshifted")==0||
+       strcmp(p,"array_float_element2d_nonshifted")==0)
         return fz_element2d_nonshifted(m,b,c);
     /* float_dom(x, [lo1,hi1, lo2,hi2, ...]): membership in a finite union of
        closed intervals.  A union of closed sets is closed, so this is exact:

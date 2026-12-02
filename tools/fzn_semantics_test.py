@@ -742,6 +742,95 @@ def test_set_array_elements() -> None:
             f"an out-of-range set subscript was not declined by name: {out} {err!r}")
 
 
+def _int_blocks(out: str):
+    """frozenset of {name: int} for every printed integer block."""
+    got = set()
+    for blk in out.split("----------"):
+        d = {}
+        for line in blk.splitlines():
+            m = re.match(r"^([A-Za-z_]\w*) = (-?\d+);$", line.strip())
+            if m:
+                d[m.group(1)] = int(m.group(2))
+        if d:
+            got.add(frozenset(d.items()))
+    return got
+
+
+def test_parameter_matrix_element() -> None:
+    """A 2-D *parameter* matrix as an element array.
+
+    `array_{int,bool,float}_element2d_nonshifted` were routed only for the
+    `array_var_*` spellings, so `m[i, j]` over a parameter table -- the shape
+    MiniZinc emits for a cost matrix -- declined, although the encoder already
+    folds a fully constant cell array into one row.  The literal form is the
+    FlatZinc `array2d(l1,u1,l2,u2,[..])`; the `l1..u1` form is only what the
+    *printer* writes.
+    """
+    m2 = "array [1..2,1..2] of int: m = array2d(1,2,1,2,[1,2,3,4]);\n"
+    out = run_model(m2 + "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+                    "var 1..4: y :: output_var;\n"
+                    "constraint array_int_element2d_nonshifted(i, j, m, y);\n"
+                    "solve satisfy;\n", "-a")
+    require(out.count("----------") == 4
+            and frozenset({("i", 2), ("j", 2), ("y", 4)}) in _int_blocks(out),
+            f"parameter matrix element:\n{out}")
+    # the inline literal, and a second index set that does not start at 1
+    out = run_model("var 3..4: i :: output_var;\nvar 5..6: j :: output_var;\n"
+                    "var 7..10: y :: output_var;\n"
+                    "constraint array_int_element2d_nonshifted("
+                    "i, j, array2d(3,4,5,6,[7,8,9,10]), y);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 4
+            and frozenset({("i", 3), ("j", 5), ("y", 7)}) in _int_blocks(out)
+            and frozenset({("i", 4), ("j", 6), ("y", 10)}) in _int_blocks(out),
+            f"inline array2d literal with shifted index sets:\n{out}")
+    # a constant value pins the pair, and a wrong constant is infeasible
+    out = run_model(m2 + "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+                    "constraint array_int_element2d_nonshifted(i, j, m, 3);\n"
+                    "solve satisfy;\n", "-a")
+    require(out.count("----------") == 1
+            and frozenset({("i", 2), ("j", 1)}) in _int_blocks(out),
+            f"constant result of a parameter matrix element:\n{out}")
+    rc, out, err = run_model_full(
+        m2 + "constraint array_int_element2d_nonshifted(2, 1, m, 4);\nsolve satisfy;\n")
+    require(rc == 0 and "UNSATISFIABLE" in out,
+            f"m[2,1] = 3, so a constant 4 is infeasible:\n{out} {err}")
+    # bool and float parameter matrices
+    out = run_model("array [1..2,1..2] of bool: m = array2d(1,2,1,2,[true,false,true,true]);\n"
+                    "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+                    "var bool: y :: output_var;\n"
+                    "constraint i = 1;\nconstraint j = 1;\n"
+                    "constraint array_bool_element2d_nonshifted(i, j, m, y);\n"
+                    "solve satisfy;\n")
+    require("y = true;" in out, f"bool parameter matrix element:\n{out}")
+    out = run_model("array [1..2,1..2] of float: m = array2d(1,2,1,2,[1.5,2.5,3.5,4.5]);\n"
+                    "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+                    "var 1.0..5.0: y :: output_var;\n"
+                    "constraint i = 2;\nconstraint j = 2;\n"
+                    "constraint array_float_element2d_nonshifted(i, j, m, y);\n"
+                    "solve satisfy;\n")
+    require("y = 4.5;" in out, f"float parameter matrix element:\n{out}")
+    # the whole (i, j, y) set against the table, over random shapes
+    rng = random.Random(20261127)
+    for _ in range(5):
+        l1 = rng.choice([1, 1, 2])
+        n1 = rng.randint(1, 2)
+        l2 = rng.choice([1, 3])
+        n2 = rng.randint(1, 2)
+        h1, h2 = l1 + n1 - 1, l2 + n2 - 1
+        vals = [rng.randint(-3, 9) for _ in range(n1 * n2)]
+        body = (f"array [{l1}..{h1},{l2}..{h2}] of int: m = "
+                f"array2d({l1},{h1},{l2},{h2},[{', '.join(map(str, vals))}]);\n"
+                f"var {l1}..{h1}: i :: output_var;\nvar {l2}..{h2}: j :: output_var;\n"
+                "var -3..9: y :: output_var;\n"
+                "constraint array_int_element2d_nonshifted(i, j, m, y);\n"
+                "solve satisfy;\n")
+        out = run_model(body, "-a")
+        expected = {frozenset({("i", i), ("j", j), ("y", vals[(i - l1) * n2 + (j - l2)])})
+                    for i in range(l1, h1 + 1) for j in range(l2, h2 + 1)}
+        require(_int_blocks(out) == expected and "==========" in out,
+                f"parameter matrix element solution set:\n{body}{out}")
+
+
 def test_canonical_bool_folds() -> None:
     """`bool_and`/`bool_or`/`bool_xor` in their canonical (array) form.
 
@@ -2598,6 +2687,7 @@ def main() -> int:
         test_reified_count_and_among()
         test_partition_universe_is_the_union()
         test_canonical_bool_folds()
+        test_parameter_matrix_element()
         test_two_dimensional_arrays()
         test_two_dimensional_enumeration_differential()
         test_unknown_always_explains()
