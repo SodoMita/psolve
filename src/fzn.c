@@ -1519,6 +1519,36 @@ static int b_bool_operand(Builder*b,const Lin*rb){
     return q;
 }
 
+static int lin_unit_var(const Lin*l,int*out);
+
+/* Is this linear form 0/1-valued: a 0/1 constant or a 0/1 unit variable. */
+static int fz_bool_valued(const Builder*b,const Lin*l)
+{
+    if(l->n==0)return l->constant==0.0||l->constant==1.0;
+    int var;
+    if(lin_unit_var(l,&var)!=0)return 0;
+    return var>=0&&var<b->nvars&&b->isint[var]&&b->lo[var]>=0.0&&b->hi[var]<=1.0;
+}
+
+/* t = a xor b for 0/1-valued a, b (constants fold into the rows).  The four
+   rows are the convex hull of the Boolean relation, the same ones the
+   3-argument bool_xor form writes:
+       t <= a+b,  t >= a-b,  t >= b-a,  t+a+b <= 2.
+   (`t >= a`/`t >= b` would be the *disjunction*, not the xor: it makes
+   (a,b) = (1,1) infeasible instead of t = 0.) */
+static void fz_xor_col(Builder*b,const Lin*a,const Lin*bv,int t)
+{
+    Lin d3;memset(&d3,0,sizeof(d3));lin_term(&d3,t,1.0);lin_into(&d3,a,-1.0);lin_into(&d3,bv,-1.0);
+    Lin d1;memset(&d1,0,sizeof(d1));lin_term(&d1,t,1.0);lin_into(&d1,a,-1.0);lin_into(&d1,bv,1.0);
+    Lin d2;memset(&d2,0,sizeof(d2));lin_term(&d2,t,1.0);lin_into(&d2,bv,-1.0);lin_into(&d2,a,1.0);
+    Lin d4;memset(&d4,0,sizeof(d4));lin_term(&d4,t,1.0);lin_into(&d4,a,1.0);lin_into(&d4,bv,1.0);
+    b_put(b,'<',0.0,&d3);            /* t - a - b <= 0 */
+    b_put(b,'>',0.0,&d1);            /* t - a + b >= 0 */
+    b_put(b,'>',0.0,&d2);            /* t - b + a >= 0 */
+    b_put(b,'<',2.0,&d4);            /* t + a + b <= 2 */
+    lin_free(&d1);lin_free(&d2);lin_free(&d3);lin_free(&d4);
+}
+
 /* Tight-enough bounds for a linear form over the builder boxes.  The FlatZinc
    bridge deliberately gives every variable a finite box, so these are also
    usable for exact integer big-M encodings. */
@@ -3410,9 +3440,11 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         lin_free(&l1);lin_free(&l2);lin_free(&l3);lin_free(&dd);
         return 0;
     }
-    /* boolean conjunctions / disjunctions / xor (exact, bool vars are 0/1) */
-    if(strcmp(p,"bool_and")==0||strcmp(p,"bool_or")==0||strcmp(p,"bool_xor")==0){
-        if(c->nargs<3)return -1;
+    /* boolean conjunctions / disjunctions / xor (exact, bool vars are 0/1).
+       Only the 3-argument binary form: with two arguments these names are the
+       array form below, and returning -1 here would end the dispatch before it
+       is reached. */
+    if((strcmp(p,"bool_and")==0||strcmp(p,"bool_or")==0||strcmp(p,"bool_xor")==0)&&c->nargs>=3){
         if(parse_lin(m,c->args[0],&l1)!=0)return -1;
         if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);return -1;}
         if(parse_lin(m,c->args[2],&l3)!=0){lin_free(&l1);lin_free(&l2);return -1;}
@@ -3509,8 +3541,14 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
     }
     /* array_bool_and(x[], r) and array_bool_or(x[], r): conjunction/disjunction
        over an array of booleans (0/1), r is 0/1. */
-    if(strcmp(p,"array_bool_and")==0||strcmp(p,"array_bool_or")==0){
-        int is_and = (strcmp(p,"array_bool_and")==0);
+    /* The canonical FlatZinc spelling is `bool_and(x[], r)` / `bool_or(x[], r)`:
+       the array argument with a result.  Only the deprecated `array_bool_*`
+       names reached this encoder, so every shape written the canonical way --
+       constants included -- declined.  Same rows, so the same code. */
+    int canon_and = (strcmp(p,"bool_and")==0&&c->nargs==2);
+    int canon_or  = (strcmp(p,"bool_or")==0&&c->nargs==2);
+    if(strcmp(p,"array_bool_and")==0||strcmp(p,"array_bool_or")==0||canon_and||canon_or){
+        int is_and = (strcmp(p,"array_bool_and")==0||canon_and);
         if(c->nargs<2)return -1;
         Lin*arr;int narr;
         if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
@@ -3555,6 +3593,38 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         }
         lin_free(&sum);lin_free(&rb);free_lins(arr,narr);
         return 0;
+    }
+    /* bool_xor(x[], r): r is the parity of the array.  Folded pairwise with the
+       exact four rows above, so the encoding is linear in the array length --
+       no enumeration, hence no cap.  Canonical in the FlatZinc library, and
+       every shape of it used to decline. */
+    if(!strcmp(p,"bool_xor")&&c->nargs==2){
+        Lin*arr;int narr;
+        if(parse_array(m,c->args[0],&arr,&narr)!=0)return -1;
+        Lin rb;
+        if(parse_lin(m,c->args[1],&rb)!=0){free_lins(arr,narr);return -1;}
+        int r=b_bool_operand(b,&rb);
+        int rc=0;
+        if(narr==0){                       /* xor of nothing is false */
+            Lin d0;memset(&d0,0,sizeof(d0));lin_term(&d0,r,1.0);
+            b_put(b,'=',0.0,&d0);lin_free(&d0);
+        } else {
+            int prev=b_bool_operand(b,&arr[0]);
+            for(int i=1;i<narr&&rc==0;i++){
+                if(!fz_bool_valued(b,&arr[i])){rc=1;break;}
+                int t=b_newvar(b,0.0,1.0);
+                Lin a;memset(&a,0,sizeof(a));lin_term(&a,prev,1.0);
+                fz_xor_col(b,&a,&arr[i],t);
+                lin_free(&a);
+                prev=t;
+            }
+            if(rc==0&&prev!=r){
+                Lin d;memset(&d,0,sizeof(d));lin_term(&d,prev,1.0);lin_term(&d,r,-1.0);
+                b_put(b,'=',0.0,&d);lin_free(&d);
+            }
+        }
+        free_lins(arr,narr);lin_free(&rb);
+        return rc;
     }
     /* int_neg/float_neg(a,b): b = -a  (int_negate is the stdlib alias) */
     if(strcmp(p,"int_neg")==0||strcmp(p,"int_negate")==0||strcmp(p,"float_neg")==0){

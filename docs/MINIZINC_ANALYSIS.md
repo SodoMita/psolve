@@ -1704,6 +1704,42 @@ argument.
 reports 12 WRONG, on the fixed one 126/0.  `gen_card` alone could not see the
 array reading -- it only ever built a scalar set.
 
+### 11.23 `bool_and`/`bool_or`/`bool_xor` are written with an array argument
+
+The FlatZinc library declares these three with an array and a result --
+`bool_and(x[], r)` -- and `array_bool_and(x[], r)` is the deprecated alias.  Only
+the alias reached an encoder, and the 3-argument *binary* form of the same name
+answered "not mine" for a 2-argument call, ending the dispatch before the array
+form could be reached.  The result was that every shape of the canonical spelling
+declined:
+
+```
+constraint bool_and([true, true], b);     before: =====UNKNOWN=====
+                                          after:  b = true;
+constraint bool_xor([true, true], b);     before: =====UNKNOWN=====
+                                          after:  b = false;
+constraint bool_or([], b);                before: =====UNKNOWN=====
+                                          after:  b = false;
+```
+
+The rows were already in the tree -- the conjunction/disjunction ones exact over
+0/1 arguments, with constant elements folded (`bool_and([true, v], b)` pins `b`
+and leaves `v` free, which is what stops the fold from over-constraining).  The
+parity had no array form at all, so it gets one: a pairwise fold with the same
+four rows as the binary `bool_xor` (`t <= a+b`, `t >= a-b`, `t >= b-a`,
+`t+a+b <= 2`), which is linear in the array length and needs no enumeration --
+the SAT lane's parity clause generation is exponential and capped, this is not.
+Writing `t >= a`/`t >= b` instead would be the *disjunction* (it makes
+`[true, true]` infeasible, which is how the first draft of this fold failed);
+`bool_xor([true, true], b)` now answers `b = false` and `bool_xor([true, true, v],
+b)` answers `b = v`.
+
+`fzn_const_verify` grew nine of these (table 39 -> 48; the pre-change binary
+answers nine of them UNKNOWN), and `test_canonical_bool_folds` pins the constants,
+the empty folds, the two "a constant decides the fold, the variable stays free"
+cases, the cancelled-parity case, the binary form, and the whole `-a` solution set
+against brute force over random models mixing constants and variables.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

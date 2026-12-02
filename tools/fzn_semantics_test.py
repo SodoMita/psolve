@@ -742,6 +742,89 @@ def test_set_array_elements() -> None:
             f"an out-of-range set subscript was not declined by name: {out} {err!r}")
 
 
+def test_canonical_bool_folds() -> None:
+    """`bool_and`/`bool_or`/`bool_xor` in their canonical (array) form.
+
+    The FlatZinc library declares these with an *array* argument and a result --
+    `bool_and(x[], r)` -- while only the deprecated `array_bool_*` spellings
+    reached an encoder, so a model written the canonical way answered UNKNOWN for
+    every shape, all-constant ones included.  The rows were already there; what
+    was missing was the name, and the 3-argument binary form returned "not mine"
+    for a 2-argument call before the array form could be reached.
+    """
+    truth = [("bool_and", "[true, true]", True), ("bool_and", "[true, false]", False),
+             ("bool_or", "[false, false]", False), ("bool_or", "[true, false]", True),
+             ("bool_xor", "[true, true]", False), ("bool_xor", "[true, false]", True),
+             ("bool_and", "[]", True), ("bool_or", "[]", False), ("bool_xor", "[]", False)]
+    for name, arr, want in truth:
+        out = run_model("var bool: b :: output_var;\n"
+                        f"constraint {name}({arr}, b);\nsolve satisfy;\n")
+        require(f"b = {'true' if want else 'false'};" in out,
+                f"{name}({arr}, b) is {want}:\n{out}")
+    # a constant that decides the fold, next to a variable
+    out = run_model("var bool: v :: output_var;\nvar bool: b :: output_var;\n"
+                    "constraint bool_or([true, v], b);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 2 and out.count("b = true;") == 2,
+            f"bool_or([true, v], b) must not constrain v:\n{out}")
+    out = run_model("var bool: v :: output_var;\nvar bool: b :: output_var;\n"
+                    "constraint bool_and([false, v], b);\nsolve satisfy;\n", "-a")
+    require(out.count("----------") == 2 and out.count("b = false;") == 2,
+            f"bool_and([false, v], b) must not constrain v:\n{out}")
+    # parity: two constants cancel, so b = v
+    out = run_model("var bool: v :: output_var;\nvar bool: b :: output_var;\n"
+                    "constraint bool_xor([true, true, v], b);\nsolve satisfy;\n", "-a")
+    blocks = _bool_blocks(out)
+    require(out.count("----------") == 2
+            and frozenset({("v", False), ("b", False)}) in blocks
+            and frozenset({("v", True), ("b", True)}) in blocks,
+            f"bool_xor([true, true, v], b) is b = v:\n{out}")
+    # the whole solution set, mixed constants and variables, all three folds
+    rng = random.Random(20261126)
+    folds = {"and": lambda vs: all(vs), "or": lambda vs: any(vs),
+             "xor": lambda vs: sum(1 for v in vs if v) % 2 == 1}
+    for name, fn in folds.items():
+        for _ in range(6):
+            n = rng.randint(0, 3)
+            kinds = [rng.choice(["const", "var", "var"]) for _ in range(n)]
+            names = [f"v{i}" for i in range(n)]
+            decl = "".join(f"var bool: {names[i]} :: output_var;\n"
+                           for i in range(n) if kinds[i] == "var")
+            elems = [rng.choice(["true", "false"]) if kinds[i] == "const" else names[i]
+                     for i in range(n)]
+            body = (decl + "var bool: b :: output_var;\n"
+                    f"constraint bool_{name}([{', '.join(elems)}], b);\nsolve satisfy;\n")
+            out = run_model(body, "-a")
+            vs = [names[i] for i in range(n) if kinds[i] == "var"]
+            expected = set()
+            for assign in itertools.product([False, True], repeat=len(vs)):
+                env = dict(zip(vs, assign))
+                vals = [(elems[i] == "true") if kinds[i] == "const" else env[names[i]]
+                        for i in range(n)]
+                d = dict(env)
+                d["b"] = fn(vals)
+                expected.add(frozenset(d.items()))
+            require(_bool_blocks(out) == expected and "==========" in out,
+                    f"bool_{name} solution set:\n{body}{out}")
+    # the binary 3-argument form still encodes
+    out = run_model("var bool: b :: output_var;\n"
+                    "constraint bool_and(true, false, b);\nsolve satisfy;\n")
+    require("b = false;" in out, f"binary bool_and still works:\n{out}")
+
+
+def _bool_blocks(out: str):
+    """({name: bool}, ...) for every printed block."""
+    got = set()
+    for blk in out.split("----------"):
+        d = {}
+        for line in blk.splitlines():
+            m = re.match(r"^([A-Za-z_]\w*) = (true|false);$", line.strip())
+            if m:
+                d[m.group(1)] = m.group(2) == "true"
+        if d:
+            got.add(frozenset(d.items()))
+    return got
+
+
 def test_partition_universe_is_the_union() -> None:
     """`fzn_partition_set(S, U)` with U a variable, and an array U that is not one.
 
@@ -2514,6 +2597,7 @@ def main() -> int:
         test_set_card_of_an_array_is_a_sum()
         test_reified_count_and_among()
         test_partition_universe_is_the_union()
+        test_canonical_bool_folds()
         test_two_dimensional_arrays()
         test_two_dimensional_enumeration_differential()
         test_unknown_always_explains()
