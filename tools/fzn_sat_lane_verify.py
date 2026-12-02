@@ -227,6 +227,48 @@ case(
     lambda env: env["b"] and env["xs1"],
 )
 
+# Repeated operands and constant *elements* inside the parity array: the chain
+# feeds the same literal twice (or a constant) into `satc_conn2`, where a wrong
+# polarity or a swapped operand shows up as a wrong solution set.
+case(
+    "xor_repeat_pair",
+    "array [1..2] of var bool: xs :: output_array([1..2]);\n"
+    "var bool: b :: output_var;\n"
+    "constraint bool_xor([xs[1], xs[1]], b);\n",
+    dict((n, [False, True]) for n in ["xs1", "xs2", "b"]),
+    lambda env: env["b"] == (env["xs1"] != env["xs1"]),
+    nvars=3,
+)
+
+case(
+    "xor_repeat_then_var",
+    "array [1..2] of var bool: xs :: output_array([1..2]);\n"
+    "var bool: b :: output_var;\n"
+    "constraint bool_xor([xs[1], xs[1], xs[2]], b);\n",
+    dict((n, [False, True]) for n in ["xs1", "xs2", "b"]),
+    lambda env: env["b"] == ((env["xs1"] != env["xs1"]) != env["xs2"]),
+    nvars=3,
+)
+
+case(
+    "xor_constant_elements",
+    "array [1..2] of var bool: xs :: output_array([1..2]);\n"
+    "var bool: b :: output_var;\n"
+    "constraint bool_xor([true, false, true, xs[1], xs[2]], b);\n",
+    dict((n, [False, True]) for n in ["xs1", "xs2", "b"]),
+    lambda env: env["b"] == (env["xs1"] != env["xs2"]),  # true,false,true cancel
+    nvars=3,
+)
+
+case(
+    "and_repeat_then_var",
+    "array [1..2] of var bool: xs :: output_array([1..2]);\n"
+    "var bool: b :: output_var;\n"
+    "constraint bool_and([xs[1], xs[1], xs[2]], b);\n",
+    dict((n, [False, True]) for n in ["xs1", "xs2", "b"]),
+    lambda env: env["b"] == (env["xs1"] and env["xs1"] and env["xs2"]),
+)
+
 # A *constant* result takes the other side of the same clause helper (`satc_rel2`
 # with a constant operand, not the reified indicator path), so it is pinned here
 # for both the array and the binary form.

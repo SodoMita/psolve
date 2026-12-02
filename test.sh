@@ -584,11 +584,12 @@ python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; 
 # answered instead.  Up to 13 operands that is invisible (CP finishes); at 14 the
 # CP search hits its 200000-node budget and `-a` prints `=====UNKNOWN=====` after
 # ~45 s instead of the 8192 parity solutions.  Each case is brute-forced here,
-# including the k = 0/1 degenerate folds, a constant result, and a non-Boolean
-# companion variable; the %%mzn-stat: intVariables line must also equal the
-# model's own variable count, so a fallback to the CP fold fails the case even
-# where CP answers correctly.  Discriminating: 7 of the 21 cases fail on
-# b58ebfd (parity_xor_14 with 0 blocks / UNKNOWN after 51 s among them).
+# including the k = 0/1 degenerate folds, a constant result, repeated operands and
+# constant elements, and a non-Boolean companion variable; the
+# %%mzn-stat: intVariables line must also equal the model's own variable count, so
+# a fallback to the CP fold fails the case even where CP answers correctly.
+# Discriminating: 10 of the 25 cases fail on b58ebfd (parity_xor_14 with 0
+# blocks / UNKNOWN after 51 s among them).
 python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit 1; }
 
 # orbit_len global (procstates 16-bit automaton, docs/PROCSTATES.md):

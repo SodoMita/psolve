@@ -1911,17 +1911,19 @@ The degenerate folds keep the FlatZinc semantics and are checked on both lanes:
 `b = true`, `bool_or([], b)` is `b = false`, `bool_xor([v], b)` is `b = v`, and
 `bool_xor([], b)` together with `b = true` is UNSATISFIABLE -- not UNKNOWN.
 
-The gate is `tools/fzn_sat_lane_verify.py` (21 cases in `test.sh`), all
+The gate is `tools/fzn_sat_lane_verify.py` (25 cases in `test.sh`), all
 brute-forced: the parity folds k = 10..14, the free-result parity, the pinned
 `bool_and`/`bool_or` folds in both polarities, a constant result for each of the
-three names (the non-reified side of `satc_rel2`), the empty and single-operand
-folds, and a parity with a non-Boolean companion variable so the CP lane keeps
-its own case.  It also requires the lane itself: `intVariables` must equal the
-model's variable count, so a decline to CP fails even where CP gets the right
-answer.  Discriminating: on `b58ebfd` it reports 7 wrong (`parity_xor_10..14`,
-`xor_free_4` and `xor_const_true` answered through the CP fold, with
-`parity_xor_14` still 0 blocks / UNKNOWN after 51 s); the fixed binary passes all
-21 in 0.6 s, and clean under ASan+UBSan.
+three names (the non-reified side of `satc_rel2`), repeated operands and constant
+*elements* inside the parity array (the chain feeding the same literal twice),
+the empty and single-operand folds, and a parity with a non-Boolean companion
+variable so the CP lane keeps its own case.  It also requires the lane itself:
+`intVariables` must equal the model's variable count, so a decline to CP fails
+even where CP gets the right answer.  Discriminating: on `b58ebfd` it reports 10
+wrong (`parity_xor_10..14`, `xor_free_4`, `xor_const_true`, `xor_repeat_pair`,
+`xor_repeat_then_var` and `xor_constant_elements` answered through the CP fold,
+with `parity_xor_14` still 0 blocks / UNKNOWN after 51 s); the fixed binary
+passes all 25 in 0.7 s, and clean under ASan+UBSan.
 `tools/fzn_bool_diff.py` gains the twelve-operand parity (1492 -> 1498 models).
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
