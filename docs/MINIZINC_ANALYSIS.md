@@ -1676,6 +1676,34 @@ does more than spot-check: it compares the whole solution set printed by `-a`
 against brute force for all nine spellings and for `among_reif` over random
 variable arrays.
 
+### 11.22 `fzn_partition_set`: a variable universe is one row per value
+
+`fzn_partition_set(S, U)` -- the sets in `S` partition `U` -- was encoded one row
+per value of the span, with `U`'s membership read as a *constant*, and it refused
+a variable universe outright ("a variable universe is not modelled").  The rows
+are `sum_i m_i(v) = m_U(v)`; nothing about them needs `m_U(v)` to be a constant,
+and a 0/1 right-hand side already carries disjointness (the sum cannot exceed
+`m_U(v) <= 1`), so the predicate is exactly those rows:
+
+```
+var set of 1..2: A, B, U;
+constraint set_eq(A, 1..1); constraint set_eq(B, 2..2);
+constraint fzn_partition_set([A, B], U);
+     before: =====UNKNOWN=====
+     after:  U = {1, 2};            (one solution over `-a`)
+```
+
+That also exposed the sibling of 11.20: `U` as an *array* of sets was read as
+element 0 and the rest dropped, so `fzn_partition_set(s, [{1,2}, {1}])` answered
+SAT -- agreeing with one universe out of two, which no reading allows.  It now
+declines, naming the predicate, like `fzn_disjoint` already did for an array
+argument.
+
+`tools/fzn_set_verify.py` grew the two generators that would have caught both
+(`gen_card_array`, `gen_partition_var`, 19 -> 21); on the pre-change binary it
+reports 12 WRONG, on the fixed one 126/0.  `gen_card` alone could not see the
+array reading -- it only ever built a scalar set.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

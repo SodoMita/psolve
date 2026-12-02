@@ -742,6 +742,43 @@ def test_set_array_elements() -> None:
             f"an out-of-range set subscript was not declined by name: {out} {err!r}")
 
 
+def test_partition_universe_is_the_union() -> None:
+    """`fzn_partition_set(S, U)` with U a variable, and an array U that is not one.
+
+    The rows are sum_i m_i(v) = m_U(v) per value: with a 0/1 right-hand side that
+    is disjointness *and* the union at once, so a variable universe needs no new
+    reasoning -- it was simply refused ("a variable universe is not modelled").
+    U as an *array* has no reading at all: the encoder used to take element 0 and
+    answer `fzn_partition_set(s, [{1,2},{1}])` with SAT, dropping the second
+    universe; it must decline instead.
+    """
+    out = run_model("var set of 1..2: A :: output_var;\n"
+                    "var set of 1..2: B :: output_var;\n"
+                    "var set of 1..2: U :: output_var;\n"
+                    "constraint set_eq(A, 1..1);\n"
+                    "constraint set_eq(B, 2..2);\n"
+                    "constraint fzn_partition_set([A, B], U);\n"
+                    "solve satisfy;\n", "-a")
+    require("U = {1, 2};" in out and out.count("----------") == 1
+            and "==========" in out,
+            f"variable universe of a partition:\n{out}")
+    out = run_model("var set of 1..2: A :: output_var;\n"
+                    "var set of 1..2: B :: output_var;\n"
+                    "var set of 1..2: U :: output_var;\n"
+                    "constraint fzn_partition_set([A, B], U);\n"
+                    "solve satisfy;\n", "-a")
+    # A, B disjoint and U = A | B: 3 * 3 pairs, less the overlapping ones
+    require(out.count("----------") == 9, f"partition solution count:\n{out}")
+    rc, out, err = run_model_full(
+        "array [1..2] of var set of 1..2: s :: output_array([1..2]);\n"
+        "constraint set_eq(s[1], 1..1);\n"
+        "constraint set_eq(s[2], 2..2);\n"
+        "constraint fzn_partition_set(s, [{1, 2}, {1}]);\n"
+        "solve satisfy;\n")
+    require(rc == 0 and "UNKNOWN" in out and "fzn_partition_set" in err,
+            f"an array as the partition universe must decline:\n{rc} {out} {err}")
+
+
 def _reif_blocks(out: str):
     """(x tuple, b) for every block of an `x = array1d(.., [..]); b = ..;` model."""
     blocks = set()
@@ -2476,6 +2513,7 @@ def main() -> int:
         test_set_array_elements()
         test_set_card_of_an_array_is_a_sum()
         test_reified_count_and_among()
+        test_partition_universe_is_the_union()
         test_two_dimensional_arrays()
         test_two_dimensional_enumeration_differential()
         test_unknown_always_explains()

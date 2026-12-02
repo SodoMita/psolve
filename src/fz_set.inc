@@ -521,23 +521,26 @@ static int fz_set_partition(Builder*b,const FZSetArr*S,const FZSetEl*U)
 {
     long vlo,vhi;
     if(fz_set_span(S,&vlo,&vhi)!=0)return 1;
-    if(U->is_var)return 1;                 /* a variable universe is not modelled */
     if(U->lo<vlo)vlo=U->lo;
     if(U->lo+U->vw-1>vhi)vhi=U->lo+U->vw-1;
     if(vhi-vlo+1>FZ_SET_MAX_SPAN)return 1;
+    /* sum_i m_i(v) = m_U(v) for every v in the span: a membership sum that is
+       itself a 0/1 column when the universe is a variable.  The same row carries
+       disjointness -- sum <= 1 because m_U(v) <= 1 -- so one row per value is
+       the whole predicate, and the universe may be a variable (it used to be
+       refused: "a variable universe is not modelled"). */
     for(long v=vlo;v<=vhi;v++){
         Lin m;fz_set_member(U,v,&m);
-        double want=m.constant;
-        lin_free(&m);
         Lin r;memset(&r,0,sizeof(r));
         for(int i=0;i<S->n;i++)fz_set_add(&r,&S->el[i],v,1.0);
-        if(r.n==0){
-            if(fabs(r.constant-want)>0.5)fz_set_infeasible(b);
-            lin_free(&r);
+        if(r.n==0&&m.n==0){
+            if(fabs(r.constant-m.constant)>0.5)fz_set_infeasible(b);
+            lin_free(&r);lin_free(&m);
             continue;
         }
-        b_put(b,'=',want,&r);
-        lin_free(&r);
+        lin_into(&r,&m,-1.0);
+        b_put(b,'=',0.0,&r);
+        lin_free(&r);lin_free(&m);
     }
     return 0;
 }
@@ -814,6 +817,10 @@ static int fz_set_try(FZModel*m,Builder*b,FZConstr*c)
         FZSetArr S;if(fz_set_arg(m,c->args[0],&S)!=0)return 1;
         FZSetArr U;int rc;
         if(fz_set_arg(m,c->args[1],&U)!=0)rc=1;
+        /* The universe is a single set; an array there is untypeable, and
+           reading element 0 alone answered `fzn_partition_set(s, [{1,2},{1}])`
+           by silently dropping the second universe.  Decline instead. */
+        else if(U.n!=1)rc=1;
         else { rc=fz_set_partition(b,&S,&U.el[0]); fz_set_arr_free(&U); }
         fz_set_arr_free(&S);
         return rc;

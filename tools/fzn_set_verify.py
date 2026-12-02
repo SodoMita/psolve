@@ -148,6 +148,57 @@ def gen_card(rng):
     return text, exp
 
 
+def gen_card_array(rng):
+    """`set_card` of an *array* of sets: the sum over every element.
+
+    MiniZinc's `sum(card(s[i]))` is the reading; the encoder used to take
+    |s[1]| and answer `k = 1` for `[{1}, {1}]`, which no reading of the model
+    allows.  `gen_card` above uses a scalar set and could not see that."""
+    lo, hi = 1, rng.choice([2, 3])
+    n = rng.choice([2, 3])
+    k = rng.randint(0, n * (hi - lo + 1))
+    reified = rng.random() < 0.5
+    decl = (f"array [1..{n}] of var set of {lo}..{hi}: s :: output_array([1..{n}]);\n")
+    if reified:
+        text = decl + (f"var bool: b :: output_var;\n"
+                       f"constraint set_card_reif(s, {k}, b);\nsolve satisfy;\n")
+    else:
+        text = decl + f"constraint set_card(s, {k});\nsolve satisfy;\n"
+    exp = set()
+    for combo in itertools.product(subsets(lo, hi), repeat=n):
+        total = sum(len(x) for x in combo)
+        d = {"s": ("array", tuple(("set", x) for x in combo))}
+        if reified:
+            d["b"] = ("bool", total == k)
+        elif total != k:
+            continue
+        exp.add(canon_block(d))
+    return text, exp
+
+
+def gen_partition_var(rng):
+    """`fzn_partition_set` with the universe as a *variable*.
+
+    One row per value: sum_i m_i(v) = m_U(v).  A 0/1 right-hand side already
+    implies disjointness, so the predicate is exactly those rows -- and the
+    variable universe used to be refused outright."""
+    lo, hi = 1, rng.choice([2, 3])
+    n = rng.choice([2, 3])
+    names = [chr(ord("A") + i) for i in range(n)]
+    decl = "".join(f"var set of {lo}..{hi}: {nm} :: output_var;\n" for nm in names)
+    decl += f"var set of {lo}..{hi}: U :: output_var;\n"
+    text = decl + (f"constraint fzn_partition_set([{', '.join(names)}], U);\n"
+                   "solve satisfy;\n")
+    exp = set()
+    for combo in itertools.product(subsets(lo, hi), repeat=n):
+        if sum(len(x) for x in combo) != len(frozenset().union(*combo)):
+            continue
+        d = {nm: ("set", x) for nm, x in zip(names, combo)}
+        d["U"] = ("set", frozenset().union(*combo))
+        exp.add(canon_block(d))
+    return text, exp
+
+
 def gen_in(rng):
     lo, hi = 1, rng.choice([2, 3])
     text = (f"var {lo}..{hi}: x :: output_var;\n"
@@ -429,7 +480,8 @@ def gen_unsat(rng):
     return text, set()
 
 
-GENS = [gen_card, gen_in, gen_in_reif, gen_relation, gen_relation_reif, gen_op,
+GENS = [gen_card, gen_card_array, gen_partition_var, gen_in, gen_in_reif,
+        gen_relation, gen_relation_reif, gen_op,
         gen_all_disjoint, gen_all_equal, gen_all_different, gen_partition,
         gen_channel, gen_element_var, gen_element_par, gen_mixed_universe,
         gen_set_disjoint, gen_element2d, gen_in_reif_par, gen_in_reif_const,
