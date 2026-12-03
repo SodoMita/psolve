@@ -104,9 +104,17 @@ def expand(elems, xs):
     return out
 
 
-def model(op, elems, nvars, companion=None):
+def model(op, elems, nvars, companion=None, continuous=False):
     lines = ["array [1..%d] of var bool: xs :: output_array([1..%d]);" % (nvars, nvars),
              "var bool: b :: output_var;"]
+    if continuous:
+        # a continuous companion pins the model to the LP/MIP lane; it is not an
+        # output variable, so `-a` still enumerates the (xs, b) projection
+        lines.append("var 0.0..1.0: t;")
+        lines.append("constraint %s([%s], b);" % (op, ", ".join(elems)))
+        lines.append("constraint t = 0.5;")
+        lines.append("solve satisfy;")
+        return "\n".join(lines) + "\n"
     if companion:
         lines.append("var %d..%d: c :: output_var;" % companion[:2])
     lines.append("constraint %s([%s], b);" % (op, ", ".join(elems)))
@@ -186,14 +194,15 @@ def main():
 
         for kind, text, want, nvars_expected in (
                 ("sat", model(op, elems, nvars), want_b, nvars + 1),
-                ("cp", model(op, elems, nvars, (lo, hi, bound)), want_c, None)):
+                ("cp", model(op, elems, nvars, (lo, hi, bound)), want_c, None),
+                ("mip", model(op, elems, nvars, continuous=True), want_b, None)):
             blocks, marker, stats, result = run(text)
             checks += 1
             problems = []
             got = set()
             for blk in blocks:
                 try:
-                    if kind == "sat":
+                    if kind in ("sat", "mip"):
                         got.add((blk["xs"], blk["b"]))
                     else:
                         got.add((blk["xs"], blk["b"], blk["c"]))
@@ -225,7 +234,7 @@ def main():
     sweep_bad, sweep_checks = asserted_sweep()
     checks += sweep_checks
     failures += sweep_bad
-    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x2 lanes + %d asserted-"
+    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x3 lanes + %d asserted-"
           "parity sizes, seed=%d)"
           % (checks - failures, failures, n_models, sweep_checks, seed))
     return 0 if failures == 0 else 1

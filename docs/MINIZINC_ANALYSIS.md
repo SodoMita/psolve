@@ -2051,10 +2051,11 @@ rows a repeated element also handed the SAT lane a pure-Boolean model, so the ro
 never ran. A gate over "the folds" that only ever exercises one lane is half a
 gate.
 
-`tools/fzn_fold_lane_verify.py` builds each random model **twice from the same
-fold**: pure Boolean (the SAT lane answers) and the same fold plus an integer
+`tools/fzn_fold_lane_verify.py` builds each random model **three times from the
+same fold**: pure Boolean (the SAT lane answers), the same fold plus an integer
 companion variable with a small interval constraint (the SAT lane declines, so the
-rows answer). Both runs are compared against the same brute force over
+rows answer), and the same fold plus a *continuous* companion (`var 0.0..1.0: t;
+constraint t = 0.5;`, not an output variable) for the LP/MIP lane. Every run is compared against the same brute force over
 `(xs, b)` / `(xs, b, c)`, and `%%mzn-stat: intVariables` must show the *expected*
 lane for each variant -- if a routing change made both variants use one lane, the
 other encoding would silently stop being covered, which is the failure mode this
@@ -2067,8 +2068,8 @@ operands and answered by the rows past the cap, so the sweep pins both encodings
 *and* the boundary (2^(k-1) models on both sides, and `intVariables` equal to k
 exactly when the clause enumeration answered).
 
-252 checks (120 models x 2 lanes + 12 asserted-parity sizes) in 0.7 s,
-`OK=252 WRONG=0`. Discriminating: on
+372 checks (120 models x 3 lanes + 12 asserted-parity sizes) in 0.7 s,
+`OK=372 WRONG=0`. Discriminating: on
 `de1a2e7` -- the tree just before the 11.25 fix, which does have the canonical
 encoder -- it reports 9 wrong out of the first 11 models, e.g.
 `bool_and([x1, x1, x1, x1])` printing six models where four exist (the extra two
