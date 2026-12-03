@@ -2031,9 +2031,14 @@ limit and never the "no lane" fallback.  The `-a` cases are the SAT lane with
 `-n 5` (exactly 5 blocks) and `-t 200` (an unpredictable count, so a range), the
 CP lane with `-a -n 500` on 8-queens (24 of 92 models) and the objective case
 above (39 of 126 optima), and single-solve truncation on both lanes (PHP(6,5)
-under `-n 5`, 20-queens under `-n 10`).  Four of the seven fail on `b58ebfd`:
-the SAT `-a` cases (no verdict line *and* the generic diagnosis) and both
-partial streams (no verdict line).
+under `-n 5`, 20-queens under `-n 10`).  It then fuzzes the invariant itself --
+48 seeded `-a` runs over five families (pure-Boolean parity, parity with an
+integer companion, n-queens, knapsack under an objective, set cardinality,
+pigeonhole as `bool_clause`) with random `-n`/`-t`/no limit, requiring that every
+run ends with **exactly one** verdict line and that it is the last one.  Six of
+the 55 checks fail on `b58ebfd`: the SAT `-a` cases (no verdict line *and* the
+generic diagnosis), both hand-written partial streams, and two fuzzed runs that
+end on a bare `----------`.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
