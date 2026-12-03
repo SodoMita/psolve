@@ -568,13 +568,14 @@ fi
 python3 tools/fzn_output_check.py 2000 20260815 8 || { echo "fzn_output_check: FAIL"; exit 1; }
 
 # `-a` under an objective enumerates every OPTIMAL solution (two-phase: prove z*,
-# then re-solve with the objective pinned and enumerate).  Sixteen hand-written
+# then re-solve with the objective pinned and enumerate).  Seventeen hand-written
 # models whose encodings introduce auxiliaries -- element selectors (int, var and
 # 2-D param), reification, table supports, set-domain membership, bool2int,
 # duplicate array entries, cumulative/disjunctive literals, linear and parity ties
-# -- each compared against its own brute force (projective equality on the
-# optimal set).  Discriminating: 4 of the 16 fail on 1e252ee (three declines plus
-# an optimum of 2 where the answer is 4).
+# (the parity one with an integer companion variable, so the two-phase enumeration
+# runs on the CP lane with six optima) -- each compared against its own brute
+# force (projective equality on the optimal set).  Discriminating: 4 of the 17
+# fail on 1e252ee (three declines plus an optimum of 2 where the answer is 4).
 python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; }
 # The Boolean SAT lane has to carry the canonical array folds
 # `bool_and/or/xor(xs, b)` -- NOT only the deprecated `array_bool_*` aliases.

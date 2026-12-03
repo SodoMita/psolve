@@ -279,6 +279,26 @@ solve maximize n;
 )
 
 # the canonical parity fold (docs 11.23) under an objective: two optima.
+# The canonical parity fold in a *mixed* model (an integer companion variable
+# keeps it out of the SAT lane, docs/MINIZINC_ANALYSIS.md 11.28/11.29) with six
+# optima: the optimum is every assignment with one false operand, so a two-phase
+# enumeration that duplicates or drops an optimum fails on the count alone.
+create(
+    "bool_xor_opt6",
+    """array [1..6] of var bool: q :: output_array([1..6]);
+var 1..2: k :: output_var;
+constraint bool_xor(q, true);
+constraint k = 1;
+solve maximize q[1] + q[2] + q[3] + q[4] + q[5] + q[6] + k;
+""",
+    {"q1": [False, True], "q2": [False, True], "q3": [False, True],
+     "q4": [False, True], "q5": [False, True], "q6": [False, True],
+     "k": [1, 2]},
+    ["(q1 + q2 + q3 + q4 + q5 + q6) % 2 == 1", "k == 1"],
+    lambda s: s["q1"] + s["q2"] + s["q3"] + s["q4"] + s["q5"] + s["q6"] + s["k"],
+    lambda s: (s["q1"], s["q2"], s["q3"], s["q4"], s["q5"], s["q6"], s["k"]),
+)
+
 create(
     "bool_xor_ties",
     """var bool: x :: output_var;

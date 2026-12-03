@@ -1862,7 +1862,10 @@ parameter-matrix element, and a wrong objective is the worst failure mode (the
   cell that is read.
 
 All five are answered correctly now; on `1e252ee` four of them fail (`WRONG=4`),
-three by declining and one by returning the wrong optimum.
+three by declining and one by returning the wrong optimum.  A sixth case pins the
+canonical parity fold with an integer companion variable (six optima, so a
+duplicated or dropped optimum fails on the count), because an objective keeps the
+model off the SAT lane (§11.28, §11.29); 11 -> 17.
 
 ### 11.28 `fail=1` ended the SAT build: the canonical folds never reached the lane
 
