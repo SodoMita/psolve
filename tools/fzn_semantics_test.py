@@ -1992,6 +1992,91 @@ def test_cp_gecode_offset() -> None:
                 f"variable-offset element wrong witness i={iv} v={vv}:\n{out}")
 
 
+def test_parameter_array_initialisers() -> None:
+    """A parameter array's values and length come from the initialiser, parsed.
+
+    The reader counted the commas in an initialiser and kept whatever the parser
+    produced *if* the count happened to agree; otherwise the cells stayed at
+    ``calloc`` zeros and the model was answered with them.  Both spellings a
+    driver emits missed the count: ``p = array1d(1..3, [7, 8, 9])`` (the
+    wrapper's own comma) and ``q = p`` (a whole-array alias, no comma at all).
+    That produced fabricated answers -- ``c = 0;`` three times, or a confident
+    ``=====UNSATISFIABLE=====`` when the values were constrained away from zero --
+    and counting also let the text override the declaration, so
+    ``array [1..4] of int: p = [7, 8, 9];`` quietly became a three-element array
+    and ``array [1..2] of int: p = [7, 8, 9];`` dropped the 9.
+    """
+    def pairs(out: str) -> set:
+        got = set()
+        for blk in out.split("----------"):
+            m_i = re.search(r"^i = (-?\d+);$", blk, re.M)
+            m_c = re.search(r"^c = (-?\d+);$", blk, re.M)
+            if m_i and m_c:
+                got.add((int(m_i.group(1)), int(m_c.group(1))))
+        return got
+
+    EL = """{decl}
+var {r}: i :: output_var;
+var 0..99: c :: output_var;
+constraint array_int_element{ns}(i, p, c);
+solve satisfy;
+"""
+    # value legs: every spelling of "these three numbers" has to agree
+    value_legs = [
+        ("[1..3]", "array [1..3] of int: p = [7, 8, 9];", "", "1..3", 1),
+        ("array1d(1..3)", "array [1..3] of int: p = array1d(1..3, [7, 8, 9]);", "", "1..3", 1),
+        ("array1d(0..2)", "array [1..3] of int: p = array1d(0..2, [7, 8, 9]);", "", "1..3", 1),
+        ("whole-array alias", "array [1..3] of int: p = [7, 8, 9];\n"
+                              "array [1..3] of int: q = p;", "", "1..3", 1),
+        ("implicit extent", "array [int] of int: p = [7, 8, 9];", "", "1..3", 1),
+        ("2-based + nonshifted", "array [2..4] of int: p = [7, 8, 9];", "_nonshifted", "2..4", 2),
+        ("2-based array1d + nonshifted",
+         "array [2..4] of int: p = array1d(2..4, [7, 8, 9]);", "_nonshifted", "2..4", 2),
+    ]
+    for name, decl, ns, span, lo in value_legs:
+        # `q = p` names the alias q, so the constraint has to follow the declaration
+        src = EL.format(decl=decl, r=span, ns=ns)
+        if name == "whole-array alias":
+            src = src.replace("array_int_element(i, p, c)", "array_int_element(i, q, c)")
+        want = {(lo + k, 7 + k) for k in range(3)}
+        got = pairs(run_model(src, "-s", "-a"))
+        require(got == want,
+                f"parameter array via {name} gave {sorted(got)}, want {sorted(want)}")
+
+    # a declared extent the literal does not match is a read error, not a resize
+    reject_legs = [
+        ("short literal", "array [1..4] of int: p = [7, 8, 9];\n" + EL.format(decl="", r="1..3", ns="")),
+        ("long literal", "array [1..2] of int: p = [7, 8, 9];\n" + EL.format(decl="", r="1..3", ns="")),
+        ("non-constant initialiser", "var 1..3: a;\narray [1..2] of int: p = [a, a];\n"
+                                     + EL.format(decl="", r="1..3", ns="")),
+        ("2-D extent mismatch", "array [1..2, 1..2] of int: m = array2d(1,2,1,3,[1,2,3,4,5,6]);\n"
+                                "var 1..2: i :: output_var;\nvar 1..2: j :: output_var;\n"
+                                "var 0..9: v :: output_var;\n"
+                                "constraint array_int_element2d_nonshifted(i, j, m, v);\nsolve satisfy;\n"),
+    ]
+    for name, src in reject_legs:
+        rc, out, err = run_model_full(src, "-s", "-a")
+        require(rc == 1, f"{name}: expected a read error, got rc={rc}\nstdout:\n{out}")
+        require("=====" not in out and "----------" not in out,
+                f"{name}: a rejected model must not print a verdict or a model\n{out}")
+        require("cannot read" in err, f"{name}: the rejection must say so on stderr, got {err!r}")
+
+    # an empty parameter array is a value, not an error
+    out = run_model("""array [1..0] of int: p = [];
+var 0..1: k :: output_var;
+constraint int_eq(k, 1);
+solve satisfy;
+""", "-s", "-a")
+    require("k = 1;" in out, f"an empty parameter array must still be read:\n{out}")
+    # and a float parameter array keeps its values through the wrapper
+    out = run_model("""array [1..2] of float: p = array1d(1..2, [1.5, 2.5]);
+var 0.0..9.0: y :: output_var;
+constraint float_eq(y, p[1]);
+solve satisfy;
+""", "-s")
+    require("y = 1.5;" in out, f"float parameter array via array1d failed:\n{out}")
+
+
 def test_indexed_array_literals() -> None:
     """`array1d(<index set>, [..])` is an array argument, not a call to nothing.
 
@@ -2955,6 +3040,7 @@ def main() -> int:
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()
         test_cp_gecode_offset()
+        test_parameter_array_initialisers()
         test_indexed_array_literals()
         test_element_uses_the_declared_index_set()
         test_cp_variable_element_differential()

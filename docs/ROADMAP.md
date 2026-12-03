@@ -419,6 +419,16 @@ now stripped and its index set travels to the element encoders, so a `_nonshifte
 element over `array1d(2..4, [7,8,9])` subscripts with 2, while an enumerated index set
 declines instead of guessing (§11.38).
 
+The declaration side of the same audit found the worst kind of answer: a parameter
+array sized by counting commas in its initialiser (`p = array1d(1..3, [7,8,9])` -- the
+wrapper's own comma -- or a whole-array alias `q = p`, which has none) disagreed with the
+parser, the fill was skipped, and the model was answered with `calloc`'s zeros: `c = 0;`
+three times, or a confident `=====UNSATISFIABLE=====` once the values were constrained
+away from zero. The text could also override the declaration, silently resizing
+`array [1..4] of int: p = [7,8,9];` to three elements. The initialiser is now parsed and
+authoritative: values and length come from it, a mismatch with a declared extent rejects
+the file, a non-constant element rejects it, and an empty table still reads (§11.39).
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

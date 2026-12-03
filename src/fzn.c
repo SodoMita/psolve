@@ -1426,26 +1426,75 @@ int fz_read(const char*path,FZModel*m)
                         d->base_idx=contiguous&&first>=0?first:-1;
                         free_lins(arr,narr);
                     } else if(d->is_array){
-                        /* `array [int,int] of int: T = array2d(l1,u1,l2,u2,[..])`
-                           wires the same shape as the 2-D element predicate
-                           expects: the declared extents, or the literal's own
-                           when the declaration left them implicit. */
+                        /* A parameter array's values, and its length, come from the
+                           initialiser -- parsed, never counted.
+
+                           The old branch counted the commas in the initialiser text
+                           and then kept whatever `parse_array` produced *if* the two
+                           happened to agree; when they did not, the cells stayed at
+                           `calloc` zeros and the model was answered with them.  Both
+                           spellings a driver emits hit that: `array [1..3] of int:
+                           p = array1d(1..3, [7, 8, 9]);` counted four commas (the
+                           wrapper's own one included), and `array [1..3] of int: q =
+                           p;` -- a whole-array alias -- counted none.  The result was
+                           a *fabricated* verdict: `c = 0;` three times, or
+                           `=====UNSATISFIABLE=====` when the values were constrained
+                           away from zero.  Counting also let the text override the
+                           declaration: `array [1..4] of int: p = [7, 8, 9];` silently
+                           became a three-element array, and the shorter
+                           `array [1..2] of int: p = [7, 8, 9];` dropped the 9.
+
+                           Now the literal is parsed first and has to agree with the
+                           declared extent (or *be* the extent when the declaration
+                           left it implicit); a mismatch rejects the file, which is
+                           the honest answer for an initialiser FlatZinc itself
+                           requires to match. */
                         long a1=0,c1=0,a2=0,c2=0;
                         int is2d=(fz_array2d_dims(m,rhs,&a1,&c1,&a2,&c2)==0);
-                        int nel;
+                        int declared=(d->n>0&&d->n2>0)?d->n*d->n2:(d->n>0?d->n:0);
+                        int nel=0;
+                        Lin*arr=NULL;int narr=0;
                         if(is2d){
                             if(d->n>0&&d->n2>0&&(d->n!=c1||d->n2!=c2)){psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;}
                             d->index_lo=(int)a1;d->n=(int)c1;d->n_set=1;
                             d->index_lo2=(int)a2;d->n2=(int)c2;
-                            nel=c1*c2;
+                            nel=(int)(c1*c2);
+                            if(parse_array(m,rhs,&arr,&narr)!=0||narr!=nel){
+                                if(arr)free_lins(arr,narr);
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
                         } else {
-                            nel=1;for(size_t p=0;p<strlen(rhs);p++)if(rhs[p]==',')nel++;
-                            if(d->n2>0&&d->n>0&&d->n2*d->n>0)nel=d->n*d->n2;
+                            if(parse_array(m,rhs,&arr,&narr)!=0){
+                                if(arr)free_lins(arr,narr);
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
+                            /* `array [1..0] of int: p = [];` is how an empty table
+                               is written; only a literal shorter or longer than a
+                               non-empty declared extent is an error. */
+                            if(narr>0&&declared>0&&narr!=declared){
+                                free_lins(arr,narr);
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
+                            if(narr==0&&declared>0){
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
+                            nel=narr;
                             d->n=nel;d->n2=0;
                         }
-                        d->par=(double*)psolve_calloc((size_t)nel,sizeof(double));d->par_int=(int*)psolve_calloc((size_t)nel,sizeof(int));
-                        Lin*arr;int narr;
-                        if(parse_array(m,rhs,&arr,&narr)==0&&narr==nel){for(int q=0;q<nel;q++){d->par[q]=arr[q].constant;d->par_int[q]=(int)llround(arr[q].constant);}free_lins(arr,narr);}
+                        d->par=(double*)psolve_malloc((size_t)(nel?nel:1)*sizeof(double));
+                        d->par_int=(int*)psolve_malloc((size_t)(nel?nel:1)*sizeof(int));
+                        for(int q=0;q<nel;q++){
+                            if(arr[q].n!=0){   /* a parameter initialiser is constant */
+                                free_lins(arr,narr);
+                                psolve_free(d->par);d->par=NULL;
+                                psolve_free(d->par_int);d->par_int=NULL;
+                                d->n=0;
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
+                            d->par[q]=arr[q].constant;
+                            d->par_int[q]=(int)llround(arr[q].constant);
+                        }
+                        free_lins(arr,narr);
                     } else if(is_var){
                         d->n=1;
                         Lin l;memset(&l,0,sizeof(l));

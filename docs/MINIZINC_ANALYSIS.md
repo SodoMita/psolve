@@ -2561,6 +2561,57 @@ refused the wrapper -- it reports
     plain:      s = 6; ---------- ==========
     array1d:    =====UNKNOWN=====
 
+### 11.39 A parameter array's length comes from its literal, not from its commas (2026-11-25)
+
+The declaration reader sized a parameter array by counting the commas in its
+initialiser text, then called the array parser and kept the result *if* the two counts
+happened to agree:
+
+    nel = 1; for (p = rhs; *p; p++) if (*p == ',') nel++;     /* the text */
+    if (parse_array(m, rhs, &arr, &narr) == 0 && narr == nel) fill(d->par, arr, nel);
+                                                             /* else: zeros stay */
+
+Both spellings a driver emits miss that count.  `array [1..3] of int: p = array1d(1..3,
+[7, 8, 9]);` counts the wrapper's own comma (four cells against three values), and
+`array [1..3] of int: q = p;` -- a whole-array alias, which the reader otherwise handles
+for `var` arrays -- has no comma at all (one cell against three).  In both the fill was
+skipped and `calloc`'s zeros were left in place, and the model was *answered* with them:
+
+    array [1..3] of int: p = array1d(1..3, [7, 8, 9]);
+    var 1..3: i :: output_var;  var 0..99: c :: output_var;
+    constraint array_int_element(i, p, c);   solve satisfy;
+    ->  i = 1; c = 0;   i = 2; c = 0;   i = 3; c = 0;   ==========
+
+with `c` constrained to `7..9` instead the same file answered a confident
+`=====UNSATISFIABLE=====`.  Neither is a decline or a slow answer: the bridge invented a
+parameter and then reported what followed from it.  Counting had a second cost, in the
+other direction: the text was allowed to override the declaration, so
+`array [1..4] of int: p = [7, 8, 9];` quietly became a three-element array and
+`array [1..2] of int: p = [7, 8, 9];` dropped the 9.
+
+The initialiser is now parsed first and is authoritative:
+
+* the values and the length come from `parse_array`, which reads `[..]`,
+  `array1d(l..u, [..])` (§11.38), `array2d(...)` and a bare array name;
+* a literal that disagrees with a non-empty declared extent rejects the file -- an
+  initialiser FlatZinc itself requires to match, so there is nothing to guess;
+* a non-constant element rejects the file: a parameter's initialiser is a constant, and
+  leaving `0.0` there is exactly the fabrication above;
+* `array [1..0] of int: p = [];` still reads (an empty table is a value, not an error);
+  only a non-empty declaration with an empty literal rejects.
+
+Gates: `test_parameter_array_initialisers` in `tools/fzn_semantics_test.py` -- seven
+spellings of the same three values (`[..]`, `array1d(1..3, ..)`, `array1d(0..2, ..)`, a
+whole-array alias, an implicit extent, and two 2-based forms under `array_int_element` /
+`_nonshifted`) each against the exact `(i, c)` set; four reject legs (short literal, long
+literal, non-constant initialiser, 2-D extent mismatch) requiring exit 1, no verdict and
+no model block, with the reason on stderr; and two controls (an empty parameter array,
+a float parameter array through `array1d`).  It is discriminating: on `ce66161` the
+first leg reports
+
+    parameter array via array1d(1..3) gave [(1, 0), (2, 0), (3, 0)],
+    want [(1, 7), (2, 8), (3, 9)]
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
