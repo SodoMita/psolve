@@ -2510,6 +2510,57 @@ discriminating: on `c428c87` it reports
     array_var_int_element_nonshifted over array [1..3] gave [(1, '3'), (2, '1')],
     want [(1, '2'), (2, '3'), (3, '1')]
 
+### 11.38 `array1d(1..3, [..])` is an array argument, not a call to nothing (2026-11-25)
+
+Every predicate that takes an array goes through `parse_array`.  It understood `[..]`,
+`array2d(l1,u1,l2,u2,[..])` and a bare declared name -- but not
+`array1d(<index set>, [..])`, the one spelling FlatZinc has for an array literal with
+an explicit index set.  The wrapper fell through to the expression parser as an
+unknown function call, so *the whole vocabulary* declined such a model at once:
+`int_lin_eq`, `int_lin_le`, `int_lin_ne`, `bool_clause`, `array_bool_and`,
+`all_different_int`, `array_int_maximum`, and every element form, each reporting
+"cannot be encoded exactly by any lane".  Nothing about the model is doubtful -- Gecode
+reads it, and a driver emits the wrapper whenever it inlines an array whose index set
+is not 1..n -- so this was a refusal, not a decline.
+
+`parse_array` now strips `array1d(<index set>,` up to the matching `]` (depth-counted,
+so a table's `[[1],[2]]` rows survive), requires that only `)` and the end of the
+argument follow, and parses the inner list.  The index set is not discarded where it
+matters: `fz_array_arg_lo` reads it too, so `array_int_element_nonshifted` over
+`array1d(2..4, [7,8,9])` subscripts with 2 (`i=2 -> 7`, `3 -> 8`, `4 -> 9`), while the
+plain form over a wrapper that is not 1-based declines with the §11.37 message -- now
+phrased for a literal instead of pasting the whole list into stderr:
+
+    flatzinc: array_int_element needs a 1-based array, but the array argument is
+    indexed from 2 (use the _nonshifted form): no verdict
+
+An *enumerated* index set (`array1d({1,3}, [7,8])`) is not an index set FlatZinc
+allows, and position arithmetic cannot express it: `fz_array_arg_lo` returns -2, as it
+does for a lower bound that is not a literal number (`array1d(lo[1]..3, [..])`), and the
+element forms decline rather than guess which element `i=3` means or which base a
+parameter names.  Positional predicates are unaffected: they never read the index set.
+
+One neighbouring question was checked and left alone, recorded here so it is not
+mistaken for the same gap: a single-solution satisfaction answer prints
+`----------` and **no** `==========`.  That is the specified behaviour, not a missing
+marker -- the FlatZinc spec defines `==========` as "a solution was found and the
+search then explored the whole space", and its own example for `solve satisfy` with one
+solution shows exactly one block and no equals line.  Optimisation (where the single
+answer is a proven optimum) and `-a` still print it.
+
+Gate: `test_indexed_array_literals` in `tools/fzn_semantics_test.py` -- seven
+predicates x (`[..]`, `array1d(1..n, ..)`, `array1d(0..n-1, ..)`), comparing the
+solution stream byte for byte (statistics excluded, they are not the answer), the
+element family over `array1d(1..3/0..2/2..4, [7,8,9])` against the exact model set,
+and three decline cases (a plain form over a 2-based wrapper, an enumerated index set)
+requiring `=====UNKNOWN=====` with the predicate named on stderr.  It is
+discriminating: on `ede4680` -- the commit that fixed the element offset but still
+refused the wrapper -- it reports
+
+    int_lin_eq: array1d(1..3, [1,2,3]) disagrees with [1,2,3]
+    plain:      s = 6; ---------- ==========
+    array1d:    =====UNKNOWN=====
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

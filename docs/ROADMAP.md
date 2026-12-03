@@ -410,6 +410,15 @@ copy of the bug in the CP lane.  The offset is now `index_lo` of the array argum
 name rather than answering a shifted model, since the plain builtins are specified for
 1-based arrays and that is what the `_nonshifted` spellings exist for (§11.37).
 
+The same audit of array arguments found a refusal rather than a shift:
+`array1d(<index set>, [..])` -- the only spelling of an array literal with an explicit
+index set -- was not understood by `parse_array`, so every array-argument predicate at
+once (`int_lin_*`, `bool_clause`, `array_bool_and`, `all_different_int`,
+`array_int_maximum`, the element family) declined a model Gecode reads.  The wrapper is
+now stripped and its index set travels to the element encoders, so a `_nonshifted`
+element over `array1d(2..4, [7,8,9])` subscripts with 2, while an enumerated index set
+declines instead of guessing (§11.38).
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

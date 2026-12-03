@@ -296,6 +296,39 @@ static int parse_array(FZModel*m,const char*s,Lin**out,int*outn)
             *out=els;*outn=e1*e2;return 0;
         }
     }
+    /* `array1d(<index set>, [..])` is the literal spelling of an array with an
+       explicit index set -- the only way FlatZinc writes a non-1-based array
+       literal, and what a driver emits when it inlines one.  Nothing here used
+       to accept it: the wrapper reached parse_expr as an unknown function call,
+       so every array-argument predicate declined a model that Gecode accepts
+       (int_lin_eq, bool_clause, all_different_int, array_int_maximum, the
+       element family, ... all in one).  The index set is kept by the callers
+       that need it (fz_array_arg_lo); the element list is what travels. */
+    {
+        const char*q=s;
+        while(*q==' '||*q=='\t')q++;
+        if(strncmp(q,"array1d(",8)==0){
+            const char*b=strchr(q,'[');
+            if(!b)return -1;
+            const char*e=b; int depth=0;
+            for(;*e;e++){
+                if(*e=='[')depth++;
+                else if(*e==']'&&--depth==0){e++;break;}
+            }
+            if(depth!=0)return -1;
+            const char*rest=e;
+            while(*rest==' '||*rest=='\t')rest++;
+            if(*rest!=')')return -1;
+            rest++;
+            while(*rest==' '||*rest=='\t')rest++;
+            if(*rest!='\0'&&*rest!=';')return -1;
+            char*sub=(char*)psolve_malloc((size_t)(e-b)+1);
+            memcpy(sub,b,(size_t)(e-b));sub[e-b]=0;
+            int r=parse_array(m,sub,out,outn);
+            psolve_free(sub);
+            return r;
+        }
+    }
     /* An array argument may be a bare identifier naming a previously-declared
        array: a par array (e.g. X_INTRODUCED_1_ = [1,1]) or a var array that
        aliases introduced vars (e.g. x = [X0,X1,..]).  Resolve to elements. */
@@ -479,6 +512,31 @@ static FZDecl*find_decl_scalar(FZModel*m,const char*name){
     return (d&&!d->is_set)?d:NULL;
 }
 
+/* Is an argument written as a bare identifier (no call, no literal)? */
+static int fz_bare_name(const char*text){
+    while(*text==' '||*text=='\t')text++;
+    size_t n=strlen(text);
+    while(n&&(text[n-1]==' '||text[n-1]=='\t'))n--;
+    if(n==0||n>=128)return 0;
+    for(size_t i=0;i<n;i++){
+        char ch=text[i];
+        if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_'))return 0;
+    }
+    return 1;
+}
+
+/* The plain `array_*_element` forms are specified over a 1-based array, so an
+   array declared (or written) with another lower bound has no exact position
+   encoding: say which form is meant instead of answering a shifted model. */
+static void fz_say_not_1based(const char*pred,const char*arg,long lo){
+    if(fz_bare_name(arg))
+        FZ_SAY("flatzinc: %s needs a 1-based array, but \"%s\" is indexed from %ld "
+               "(use the _nonshifted form): no verdict\n",pred,arg,lo);
+    else
+        FZ_SAY("flatzinc: %s needs a 1-based array, but the array argument is indexed from %ld "
+               "(use the _nonshifted form): no verdict\n",pred,lo);
+}
+
 /* The declared lower bound of an element array argument.
 
    A declared array keeps its own index set (`array [2..4] of var int: x`), and the
@@ -489,18 +547,37 @@ static FZDecl*find_decl_scalar(FZModel*m,const char*name){
    `array [1..3] of var 1..3: x` fixed to [2,3,1],
    `array_var_int_element_nonshifted(i, x, c)` answered i=1 -> c=3 (x[2]) and
    dropped i=3 entirely.  An inline literal is 1..n by FlatZinc convention.
-   Returns 0 with *lo set, or -1 when the text names a declaration that is not an
-   array (the caller declines that separately). */
+   `array1d(l..u, [..])` carries its own lower bound.
+   Returns 0 with *lo set, -1 when the text names a declaration that is not an
+   array, or -2 when the index set is not a contiguous range (both are declined
+   by the caller). */
 static int fz_array_arg_lo(FZModel*m,const char*text,long*lo){
     *lo=1;
     while(*text==' '||*text=='\t')text++;
+    if(strncmp(text,"array1d(",8)==0){
+        /* `array1d(l..u, [..])` carries its own index set.  An enumerated one
+           (`array1d({1,3}, ..)`) is not an index set FlatZinc allows, and the
+           position arithmetic the encoders do cannot express it -- -2 says so
+           and the caller declines. */
+        const char*p=text+8;
+        while(*p==' '||*p=='\t')p++;
+        int enumerated=(*p=='{');
+        if(enumerated){
+            p++;
+            while(*p==' '||*p=='\t')p++;
+        }
+        char*end=NULL;
+        long v=strtol(p,&end,10);
+        if(end==p)return -2;      /* a bound this bridge cannot read: no guess */
+        p=end;
+        while(*p==' '||*p=='\t')p++;
+        if(enumerated||!(p[0]=='.'&&p[1]=='.'))return -2;
+        *lo=v;
+        return 0;
+    }
+    if(!fz_bare_name(text))return 0;
     size_t n=strlen(text);
     while(n&&(text[n-1]==' '||text[n-1]=='\t'))n--;
-    if(n==0||n>=128)return 0;
-    for(size_t i=0;i<n;i++){
-        char ch=text[i];
-        if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_'))return 0;
-    }
     char name[128];
     memcpy(name,text,n);name[n]=0;
     FZDecl*d=find_decl_scalar(m,name);
@@ -4312,8 +4389,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         long alo = 1;
         if(fz_array_arg_lo(m,c->args[arr_arg],&alo)!=0){lin_free(&il);return 1;}
         if(!nonshifted&&!gec&&alo!=1){
-            FZ_SAY("flatzinc: %s needs a 1-based array, but \"%s\" is indexed from %ld "
-                   "(use the _nonshifted form): no verdict\n",p,c->args[arr_arg],alo);
+            fz_say_not_1based(p,c->args[arr_arg],alo);
             lin_free(&il);return 1;
         }
         double offset = (double)alo;

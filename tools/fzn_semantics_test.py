@@ -1992,6 +1992,93 @@ def test_cp_gecode_offset() -> None:
                 f"variable-offset element wrong witness i={iv} v={vv}:\n{out}")
 
 
+def test_indexed_array_literals() -> None:
+    """`array1d(<index set>, [..])` is an array argument, not a call to nothing.
+
+    Every array-argument predicate goes through one parser, and none of them
+    accepted the wrapper: `array1d(1..3, [1,2,3])` reached the expression parser
+    as an unknown function, so `int_lin_eq`, `bool_clause`, `int_lin_le`,
+    `all_different_int`, `array_int_maximum`, `array_bool_and` and the whole
+    element family all declined a model that is ordinary FlatZinc (it is how a
+    non-1-based array literal is written, and what a driver emits when it inlines
+    one).  The element forms also need the wrapper's index set, not a constant.
+    """
+    CASES = [
+        ("int_lin_eq", "var 0..9: s :: output_var;\n"
+                       "constraint int_lin_eq([1,1,1], {A}, 6);\nconstraint int_eq(s, 6);\nsolve satisfy;",
+         "[1,2,3]"),
+        ("int_lin_le", "var 0..9: s :: output_var;\n"
+                       "constraint int_lin_le([1,1,1], {A}, 6);\nconstraint int_eq(s, 0);\nsolve satisfy;",
+         "[1,2,3]"),
+        ("int_lin_ne", "var 0..9: s :: output_var;\n"
+                       "constraint int_lin_ne([1,1,1], {A}, 7);\nconstraint int_eq(s, 0);\nsolve satisfy;",
+         "[1,2,3]"),
+        ("bool_clause", "var bool: b :: output_var;\n"
+                        "constraint bool_clause({A}, [b]);\nsolve satisfy;",
+         "[false,false,false]"),
+        ("array_bool_and", "var bool: r :: output_var;\n"
+                           "constraint array_bool_and({A}, r);\n"
+                           "constraint bool_eq(r, true);\nsolve satisfy;",
+         "[true,true]"),
+        ("all_different_int", "var 1..3: a :: output_var;\n"
+                              "constraint all_different_int({A});\nsolve satisfy;", "[1,2,a]"),
+        ("array_int_maximum", "var 1..9: m :: output_var;\n"
+                              "constraint array_int_maximum(m, {A});\nconstraint int_eq(m, 3);\nsolve satisfy;",
+         "[1,3,2]"),
+    ]
+    def stream(out: str) -> str:
+        """The solution/verdict lines only: statistics are not part of the answer."""
+        return "".join(l + "\n" for l in out.splitlines() if not l.startswith("%%"))
+
+    for name, tmpl, lit in CASES:
+        n = len([t for t in lit.strip("[]").split(",")])
+        want = stream(run_model(tmpl.format(A=lit), "-s", "-a"))
+        got = stream(run_model(tmpl.format(A="array1d(1..%d, %s)" % (n, lit)), "-s", "-a"))
+        require("----------" in want, f"{name}: the plain literal control produced no model")
+        require(got == want,
+                f"{name}: array1d(1..{n}, {lit}) disagrees with {lit}\nplain:\n{want}\narray1d:\n{got}")
+        # a non-1-based index set changes nothing for a positional predicate
+        got0 = stream(run_model(tmpl.format(A="array1d(0..%d, %s)" % (n - 1, lit)), "-s", "-a"))
+        require(got0 == want,
+                f"{name}: array1d(0..{n-1}, {lit}) disagrees with the 1-based literal\n{got0}")
+
+    # the element family reads the wrapper's index set
+    EL = """var {r}: i :: output_var;
+var 7..9: c :: output_var;
+constraint {p}(i, array1d({r}, [7, 8, 9]), c);
+solve satisfy;
+"""
+    for span in ("1..3", "0..2", "2..4"):
+        lo = int(span.split("..")[0])
+        out = run_model(EL.format(r=span, p="array_int_element_nonshifted"), "-s", "-a")
+        want = {(str(lo + k), str(7 + k)) for k in range(3)}
+        got = set()
+        for blk in out.split("----------"):
+            m_i = re.search(r"^i = (-?\d+);$", blk, re.M)
+            m_c = re.search(r"^c = (-?\d+);$", blk, re.M)
+            if m_i and m_c:
+                got.add((m_i.group(1), m_c.group(1)))
+        require(got == want,
+                f"array_int_element_nonshifted over array1d({span}, [7,8,9]) gave {sorted(got)}, "
+                f"want {sorted(want)}")
+    out = run_model(EL.format(r="1..3", p="array_int_element"), "-s", "-a")
+    require(re.findall(r"^c = 7;$", out, re.M) and "c = 9;" in out,
+            f"array_int_element over array1d(1..3, ..) failed:\n{out}")
+    # a plain form over a wrapper that is not 1-based declines instead of shifting
+    rc, out, err = run_model_full(EL.format(r="2..4", p="array_int_element"), "-s", "-a")
+    require("=====UNKNOWN=====" in out and "array_int_element" in err,
+            f"array_int_element over array1d(2..4, ..) must decline; stdout={out!r} stderr={err!r}")
+    # an enumerated index set is not an index set FlatZinc allows: decline, never guess
+    rc, out, err = run_model_full(
+        """var 1..3: i :: output_var;
+var 7..9: c :: output_var;
+constraint array_int_element_nonshifted(i, array1d({1,3}, [7, 8]), c);
+solve satisfy;
+""", "-s", "-a")
+    require("=====UNKNOWN=====" in out and "array_int_element" in err,
+            f"array1d with an enumerated index set must decline; stdout={out!r} stderr={err!r}")
+
+
 def test_element_uses_the_declared_index_set() -> None:
     """``array_*_element`` subscripts with the array's own index set.
 
@@ -2868,6 +2955,7 @@ def main() -> int:
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()
         test_cp_gecode_offset()
+        test_indexed_array_literals()
         test_element_uses_the_declared_index_set()
         test_cp_variable_element_differential()
         test_cp_allsolutions_reif_clause()

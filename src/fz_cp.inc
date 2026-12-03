@@ -3045,8 +3045,7 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             long alo=1;
             if(fz_array_arg_lo(m,c->args[arr_arg],&alo)!=0){ok=0;break;}
             if(!nonshifted&&!gec&&alo!=1){
-                FZ_SAY("flatzinc: %s needs a 1-based array, but \"%s\" is indexed from %ld "
-                       "(use the _nonshifted form): no verdict\n",p,c->args[arr_arg],alo);
+                fz_say_not_1based(p,c->args[arr_arg],alo);
                 ok=0;break;
             }
             long offset=alo;
