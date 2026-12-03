@@ -7669,8 +7669,12 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         fz_solve_ctx_free(&dctx);
         if(r==2){
             /* The budget stopped the enumeration part-way: no closing
-               ==========, and the model is not UNSAT either. */
-            sol->status=2;
+               ==========, and the model is not UNSAT either.  Status 4 is
+               "a search limit truncated the search", which is what makes the
+               CLI name the limit -- status 2 borrowed the generic "no lane
+               could certify a verdict (an unsupported form ...)" line, a false
+               diagnosis for a model this lane had just answered. */
+            sol->status=4;
             sol->nodes=sat_decisions(sat);
             sat_free(sat);
             satc_free(&cnf);
@@ -7682,6 +7686,8 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
                a second time, so the honest answer is UNKNOWN (with no closing
                `==========`, the standard "the enumeration stopped early"
                signal) rather than a complete-looking set. */
+            FZ_SAY("a model found by the CDCL core does not re-check against its "
+                   "own clause set: the enumeration is not certifiable\n");
             sol->status=2;
             sat_free(sat);
             satc_free(&cnf);
@@ -8210,7 +8216,11 @@ void fz_print_solution(const FZModel*m,const FZSolution*sol)
         } else if(sol->status==1){
             if(sol->num_solutions==0) printf("=====UNSATISFIABLE=====\n");
         } else if(sol->status==2||sol->status==4){
-            if(sol->num_solutions==0) printf("=====UNKNOWN=====\n");
+            /* Always, not only when nothing was printed: a partial stream that
+               ends on `----------` with no verdict line is a set of models with
+               nothing saying it is partial (the completion marker is correctly
+               absent, but the driver has no verdict at all). */
+            printf("=====UNKNOWN=====\n");
         }
     } else {
         if(sol->status==0){

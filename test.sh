@@ -594,6 +594,14 @@ python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; 
 # cases fail on b58ebfd (parity_xor_14 with 0 blocks / UNKNOWN after 51 s among
 # them).
 python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit 1; }
+# A truncated search is never a silent one (docs/MINIZINC_ANALYSIS.md 11.30):
+# `-a` used to print =====UNKNOWN===== only when it had printed *no* model, so a
+# partial stream ended on a `----------` with no verdict at all, and the SAT
+# lane's own `-a` budget reported status 2 -- which the CLI turns into the false
+# "no lane could certify a verdict (an unsupported form ...)" line.  Both lanes
+# are driven into both limits here; every run must name the limit, print the
+# verdict line, and never close an incomplete enumeration with ==========.
+python3 tools/fzn_truncation_verify.py || { echo "fzn_truncation_verify: FAIL"; exit 1; }
 
 # orbit_len global (procstates 16-bit automaton, docs/PROCSTATES.md):
 # 8 pins (incl. honest-decline on oversized index tables), the real

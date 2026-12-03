@@ -1982,6 +1982,53 @@ sub-problem and handing it to the SAT lane -- which means giving the lane a
 mixed-integer interface it deliberately does not have.  Both are listed in
 docs/ROADMAP.md rather than attempted here.
 
+### 11.30 A truncated enumeration is not a silent one
+
+`-a` + a limit has three possible endings: all models then `==========`, no model
+then `=====UNSATISFIABLE=====`, or a search that stopped early.  The third was
+half-implemented -- `fz_print_solution` printed `=====UNKNOWN=====` only when
+`num_solutions == 0`:
+
+```
+$ ./fznsolve -a -n 5 parity20.fzn        # bool_xor(xs, b), b = true, 20 operands
+xs = array1d(1..20, [... b = true;
+----------                       (5 blocks, then nothing: no ========== and no
+                                  =====UNKNOWN===== either)
+$ ./fznsolve -a -n 200 mixed_parity7.fzn
+=====UNKNOWN=====                (0 blocks: the same truncation, with a verdict)
+```
+
+so a driver got a partial model set with no line saying it was partial.  The
+same gap covered the CP lane (`-a -n 500` on 8-queens stops at 24 of 92 models
+and ended silently).  Now every incomplete enumeration ends with
+`=====UNKNOWN=====`, and only a complete one prints `==========`.
+
+The *reason* was wrong as well, for the SAT lane's `-a` budget path: it set
+status 2, which the CLI reports as
+
+```
+fznsolve: no lane could certify a verdict for this model (an unsupported form,
+or values outside the exact range): no verdict
+```
+
+-- a false diagnosis for a model that lane had just answered five times over
+(the model is neither unsupported nor out of range; the *limit* stopped it).
+Status 4 is "a search limit truncated the search", so the CLI now says
+`search truncated after 5 nodes (node limit 5, time limit 0 ms): no proven
+verdict`, exactly like the CP and MIP lanes.  The separate decline path -- a
+CDCL model that does not re-check against its own clause set -- prints its own
+sentence instead of borrowing the generic line.
+
+Gate: `tools/fzn_truncation_verify.py` (6 cases in `test.sh`) runs both lanes
+into both limits and checks four things per run: the model count, the
+`=====UNKNOWN=====` line, the absence of `==========`, and that stderr names a
+limit and never the "no lane" fallback.  The `-a` cases are the SAT lane with
+`-n 5` (5 blocks) and `-t 30` (an unpredictable count, so a range), the CP lane
+with `-a -n 500` on 8-queens (24 of 92), and single-solve truncation on both
+lanes (PHP(6,5) under `-n 5`, 20-queens under `-n 10`).  Three of the six fail
+on `7490aa7`: the two SAT `-a` cases (no verdict line *and* the generic
+diagnosis) and the CP partial stream (no verdict line).
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core
