@@ -7489,10 +7489,39 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
             int canon=(c->nargs==2&&(!strcmp(p,"bool_and")||!strcmp(p,"bool_or")||!strcmp(p,"bool_xor")));
             int isand=!strcmp(p,"array_bool_and")||(canon&&!strcmp(p,"bool_and"));
             int isor=!strcmp(p,"array_bool_or")||(canon&&!strcmp(p,"bool_or"));
+            int canon_xor=(canon&&!isand&&!isor);
             if(c->nargs<((isor||isand||canon)?2:1)){fail=1;break;}  /* array_bool_xor: no result */
             Lin*arr=NULL;int an=0;
             if(fz_satc_empty_array(c->args[0])) an=0;
             else if(parse_array((FZModel*)m,c->args[0],&arr,&an)!=0){fail=1;break;}
+            if(canon_xor){
+                /* bool_xor(xs, b) is chained through one auxiliary per operand,
+                   so its length is bounded by the CNF (a variable each), not by
+                   the clause buffer: streaming the parsed array keeps parities
+                   longer than SATC_MAXLIT on this lane.  Falling back to the CP
+                   fold costs ~50 ms per node there (a 257-operand parity needs
+                   minutes to reach the node cap), so the cap is not academic. */
+                SatOperand bb;
+                if(satc_operand((FZModel*)m,c->args[1],&bb)!=0){free_lins(arr,an);fail=1;break;}
+                SatOperand prev; prev.is_const=0; prev.c=0; prev.lit=0; int have=0;
+                for(int i=0;i<an&&!fail;i++){
+                    SatOperand op;
+                    if(satc_from_lin(&arr[i],&op)!=0){fail=1;break;}
+                    if(!have){prev=op;have=1;continue;}
+                    SatOperand t; t.is_const=0; t.c=0; t.lit=satc_new_var(&cnf);
+                    satc_conn2(&cnf,&prev,&op,&t,2);
+                    prev=t;
+                }
+                if(!fail){
+                    if(!have){
+                        SatOperand f; f.is_const=1; f.c=0; f.lit=0;
+                        satc_rel2(&cnf,&bb,&f,0,0);        /* parity of nothing: false */
+                    } else satc_rel2(&cnf,&prev,&bb,0,0);
+                }
+                if(arr)free_lins(arr,an);
+                if(fail)break;
+                continue;
+            }
             SatOperand ops[SATC_MAXLIT+1]; int vals[SATC_MAXLIT+1]; int k=0;
             for(int i=0;i<an&&!fail;i++){
                 SatOperand op;
@@ -7523,26 +7552,6 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
                 for(int i=0;i<k;i++) vals[i]=isor?0:1;
                 vals[k]=isor?1:0;                        /* OR: b==1 with no xs; AND: b==0 with all xs */
                 satc_forbid(&cnf,ops,vals,k+1);
-            } else if(canon){
-                /* bool_xor(xs, b): b <-> parity(xs), chained through auxiliary
-                   literals -- four clauses per operand, linear in the length, so
-                   no cap; the one-argument form below has to enumerate. */
-                SatOperand bb;
-                if(satc_operand((FZModel*)m,c->args[1],&bb)!=0){fail=1;break;}
-                if(k==0){
-                    SatOperand f; f.is_const=1; f.c=0; f.lit=0;
-                    satc_rel2(&cnf,&bb,&f,0,0);        /* parity of nothing: false */
-                } else if(k==1){
-                    satc_rel2(&cnf,&ops[0],&bb,0,0);
-                } else {
-                    SatOperand prev=ops[0];
-                    for(int i=1;i<k&&!fail;i++){
-                        SatOperand t; t.is_const=0; t.c=0; t.lit=satc_new_var(&cnf);
-                        satc_conn2(&cnf,&prev,&ops[i],&t,2);
-                        prev=t;
-                    }
-                    if(!fail)satc_rel2(&cnf,&prev,&bb,0,0);
-                }
             } else {
                 /* array_bool_xor(xs): odd parity.  Enumerated, so it is capped:
                    past the cap the lane declines and the CP engine answers. */

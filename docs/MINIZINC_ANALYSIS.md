@@ -1911,24 +1911,35 @@ so it needs no enumeration and is not subject to `SATC_XORCAP`.  The asserted
 one-argument `array_bool_xor(xs)` keeps its enumeration and its cap (past the cap
 the lane declines and CP answers; k = 14 there was already 8192 blocks).
 
+The chain is fed by *streaming* the parsed array rather than staging the operands
+in the lane's clause buffer (`SATC_MAXLIT` = 256), so the three-fold family's
+operand count is no longer the clause limit: parities of 300 and 1000 operands
+answer in 3-4 ms each, and the two extremes are exact (299 of 300 pinned true
+with `b = true` is SAT, 300 of 300 is UNSATISFIABLE; likewise 999/1000).  Before
+that, 257+ operands fell to the CP fold, where a node costs ~50 ms: `-a -n 10`
+needed 5.7 s just to reach the tenth node, and with the default 200 000-node cap
+the run looked hung -- a spread of a few minutes with no verdict rather than a
+decline.
+
 The degenerate folds keep the FlatZinc semantics and are checked on both lanes:
 `bool_xor([], b)` is `b = false` (`satc_rel2(bb, false)`), `bool_and([], b)` is
 `b = true`, `bool_or([], b)` is `b = false`, `bool_xor([v], b)` is `b = v`, and
 `bool_xor([], b)` together with `b = true` is UNSATISFIABLE -- not UNKNOWN.
 
-The gate is `tools/fzn_sat_lane_verify.py` (25 cases in `test.sh`), all
-brute-forced: the parity folds k = 10..14, the free-result parity, the pinned
+The gate is `tools/fzn_sat_lane_verify.py` (28 cases in `test.sh`: 25
+brute-forced plus three count/lane pins for the 300- and 1000-operand models
+above, which are too large to enumerate): the parity folds k = 10..14, the free-result parity, the pinned
 `bool_and`/`bool_or` folds in both polarities, a constant result for each of the
 three names (the non-reified side of `satc_rel2`), repeated operands and constant
 *elements* inside the parity array (the chain feeding the same literal twice),
 the empty and single-operand folds, and a parity with a non-Boolean companion
 variable so the CP lane keeps its own case.  It also requires the lane itself:
 `intVariables` must equal the model's variable count, so a decline to CP fails
-even where CP gets the right answer.  Discriminating: on `b58ebfd` it reports 10
+even where CP gets the right answer.  Discriminating: on `b58ebfd` it reports 13
 wrong (`parity_xor_10..14`, `xor_free_4`, `xor_const_true`, `xor_repeat_pair`,
-`xor_repeat_then_var` and `xor_constant_elements` answered through the CP fold,
-with `parity_xor_14` still 0 blocks / UNKNOWN after 51 s); the fixed binary
-passes all 25 in 0.7 s, and clean under ASan+UBSan.
+`xor_repeat_then_var`, `xor_constant_elements` and the three large-parity pins
+answered through the CP fold, with `parity_xor_14` still 0 blocks / UNKNOWN after
+51 s); the fixed binary passes all 28 in 0.7 s, and clean under ASan+UBSan.
 `tools/fzn_bool_diff.py` gains the twelve-operand parity (1492 -> 1498 models).
 
 ### 11.29 A parity next to an integer variable is still exponential

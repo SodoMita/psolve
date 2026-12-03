@@ -34,7 +34,8 @@ SOLVER = os.environ.get("FZNSOLVE", "./fznsolve")
 CASES = []
 
 
-def case(name, fzn, doms, pred, marker="==========", nvars=None):
+def case(name, fzn, doms, pred, marker="==========", nvars=None,
+         solve=("-s", "-a")):
     """`doms` is ordered: the printed block is compared as a tuple in that order.
 
     `nvars`, when given, is the number of variables the model itself declares:
@@ -42,7 +43,7 @@ def case(name, fzn, doms, pred, marker="==========", nvars=None):
     column per fold element, so `%%mzn-stat: intVariables` pins the lane that
     answered (and a decline to CP fails the case even where CP gets it right).
     """
-    CASES.append((name, fzn, doms, pred, marker, nvars))
+    CASES.append((name, fzn, doms, pred, marker, nvars, solve))
 
 
 def parse_value(value):
@@ -77,11 +78,11 @@ def parse(stdout):
     return blocks, None
 
 
-def run(text):
+def run(text, solve=("-s", "-a")):
     path = pathlib.Path("/tmp/fzn_sat_lane_probe.fzn")
     path.write_text(text)
     try:
-        result = subprocess.run([str(SOLVER), "-s", "-a", str(path)],
+        result = subprocess.run([str(SOLVER), *solve, str(path)],
                                 capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
         return None, "timeout after 600 s (the CP lane is doing the work?)", ""
@@ -325,10 +326,60 @@ case(
 )
 
 
+PINS = []
+
+
+def pin(name, fzn, blocks, marker, nvars, solve=("-s",)):
+    """A model too large to brute-force: pin the block count, the marker and the
+    lane (`intVariables`), not the individual assignments."""
+    PINS.append((name, fzn, blocks, marker, nvars, solve))
+
+
+def _pinned_parity(k, trues, bval):
+    """`bool_xor(xs, b)` over k operands with `trues` of them pinned true."""
+    lines = ["array [1..%d] of var bool: xs :: output_array([1..%d]);" % (k, k),
+             "var bool: b :: output_var;",
+             "constraint bool_xor(xs, b);"]
+    lines += ["constraint xs[%d] = true;" % (i + 1) for i in range(trues)]
+    if trues < k:
+        lines.append("constraint xs[%d] = false;" % (trues + 1))
+    lines += ["constraint b = %s;" % bval, "solve satisfy;", ""]
+    return "\n".join(lines)
+
+
+# Beyond SATC_MAXLIT (256) the lane used to hand the parity to the CP fold, where
+# a node costs ~50 ms: `-a` then needed minutes to reach the node cap and the run
+# looked hung.  The chain is streamed from the parsed array now, so its length is
+# bounded by the CNF (one variable per operand) instead of the clause buffer.
+# (single-solve output ends with the block separator; the `==========` marker
+# belongs to `-a`, so the marker is not asserted here)
+pin("parity_xor_300_sat", _pinned_parity(300, 299, "true"), 1, None, 301)
+pin("parity_xor_300_unsat", _pinned_parity(300, 300, "true"), 0,
+    "=====UNSATISFIABLE=====", 301)
+pin("parity_xor_1000_sat", _pinned_parity(1000, 999, "true"), 1, None, 1001)
+
+
 def main():
     failures = 0
-    for name, fzn, doms, pred, marker, nvars in CASES:
-        blocks, got_marker, stats = run(fzn)
+    for name, fzn, want_blocks, marker, nvars, solve in PINS:
+        blocks, got_marker, stats = run(fzn, solve)
+        if blocks is None:
+            print("%-20s FAIL %s" % (name, got_marker))
+            failures += 1
+            continue
+        problems = []
+        if len(blocks) != want_blocks:
+            problems.append("blocks=%d want=%d" % (len(blocks), want_blocks))
+        if marker is not None and got_marker != marker:
+            problems.append("marker=%s want=%s" % (got_marker, marker))
+        if stats.get("intVariables") != str(nvars):
+            problems.append("intVariables=%s want=%d (the SAT lane declined to CP)"
+                            % (stats.get("intVariables"), nvars))
+        if problems:
+            failures += 1
+            print("%-20s WRONG %s" % (name, "; ".join(problems)))
+    for name, fzn, doms, pred, marker, nvars, solve in CASES:
+        blocks, got_marker, stats = run(fzn, solve)
         if isinstance(got_marker, str) and blocks is None:
             print("%-20s FAIL %s" % (name, got_marker))
             failures += 1
@@ -368,8 +419,9 @@ def main():
             print("%-20s WRONG printed=%d want=%d missing=%d extra=%d marker=%s"
                   % (name, len(blocks), len(want), len(want - got), len(got - want),
                      got_marker))
-    print("fzn_sat_lane_verify: OK=%d WRONG=%d (cases=%d)"
-          % (len(CASES) - failures, failures, len(CASES)))
+    total = len(CASES) + len(PINS)
+    print("fzn_sat_lane_verify: OK=%d WRONG=%d (cases=%d, %d brute-forced + %d pins)"
+          % (total - failures, failures, total, len(CASES), len(PINS)))
     return 0 if failures == 0 else 1
 
 
