@@ -2040,6 +2040,34 @@ the 55 checks fail on `b58ebfd`: the SAT `-a` cases (no verdict line *and* the
 generic diagnosis), both hand-written partial streams, and two fuzzed runs that
 end on a bare `----------`.
 
+### 11.31 The fold must answer the same on both lanes
+
+`bool_and/or/xor(xs, r)` has two encodings in this bridge: the SAT lane's clause
+chain (11.28) and the CP/MIP fold rows (11.23, 11.25). Which one answers depends
+on something the model's *author* never chose -- whether the model happens to
+mention a single integer variable. That is how the 11.25 row bug survived: the
+conjunction row under-counted a repeated element, and every gate that fed the
+rows a repeated element also handed the SAT lane a pure-Boolean model, so the row
+never ran. A gate over "the folds" that only ever exercises one lane is half a
+gate.
+
+`tools/fzn_fold_lane_verify.py` builds each random model **twice from the same
+fold**: pure Boolean (the SAT lane answers) and the same fold plus an integer
+companion variable with a small interval constraint (the SAT lane declines, so the
+rows answer). Both runs are compared against the same brute force over
+`(xs, b)` / `(xs, b, c)`, and `%%mzn-stat: intVariables` must show the *expected*
+lane for each variant -- if a routing change made both variants use one lane, the
+other encoding would silently stop being covered, which is the failure mode this
+whole section is about. Operand counts run 0..4 with constants, repeated variable
+references and mixed element kinds.
+
+240 checks (120 models x 2 lanes) in 0.5 s, `OK=240 WRONG=0`. Discriminating: on
+`de1a2e7` -- the tree just before the 11.25 fix, which does have the canonical
+encoder -- it reports 9 wrong out of the first 11 models, e.g.
+`bool_and([x1, x1, x1, x1])` printing six models where four exist (the extra two
+are `b = false`, which a conjunction of all-true operands cannot have), and the
+SAT-lane variants of the canonical spelling declining to the rows at all.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

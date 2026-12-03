@@ -594,6 +594,13 @@ python3 tools/fzn_allopt_verify.py || { echo "fzn_allopt_verify: FAIL"; exit 1; 
 # cases fail on b58ebfd (parity_xor_14 with 0 blocks / UNKNOWN after 51 s among
 # them).
 python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit 1; }
+# The same fold on *both* lanes (docs/MINIZINC_ANALYSIS.md 11.31): each random
+# model is built twice -- pure Boolean (SAT lane) and with an integer companion
+# (CP/MIP rows) -- and compared against the same brute force, with the answering
+# lane asserted from the stats.  Half a gate otherwise: every earlier repeated-
+# element fold case fed the SAT lane a pure-Boolean model, which is exactly how
+# the 11.25 row bug stayed invisible.
+python3 tools/fzn_fold_lane_verify.py || { echo "fzn_fold_lane_verify: FAIL"; exit 1; }
 # A truncated search is never a silent one (docs/MINIZINC_ANALYSIS.md 11.30):
 # `-a` used to print =====UNKNOWN===== only when it had printed *no* model, so a
 # partial stream ended on a `----------` with no verdict at all, and the SAT
