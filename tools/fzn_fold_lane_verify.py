@@ -127,39 +127,91 @@ def model(op, elems, nvars, companion=None, continuous=False):
 def asserted_sweep():
     """`array_bool_xor(xs)` -- the asserted parity, which has *one* argument.
 
-    It is enumerated on the SAT lane up to `SATC_XORCAP` (8) operands and answered
-    by the fold rows past the cap, so a sweep across the boundary pins both
-    encodings and the boundary itself: the counts are 2^(k-1) on both sides, and
-    the answering lane is asserted from the stats (`intVariables` equals the
-    operand count exactly when the clause enumeration answered).
+    Three encodings can answer it, and the sweep pins each on the side of
+    `SATC_XORCAP` (8) where it is the one that must answer:
+
+    * below the cap the clause enumeration answers the plain Boolean model, and
+      `intVariables` equals the operand count exactly when it did (the rows lane
+      would add an auxiliary, so this also fails if the model drifts to the
+      rows);
+    * past the cap the plain model is answered by the CP parity row (§11.32), so
+      the solution set must still be exactly 2^(k-1) and the marker complete --
+      whoever answers, a wrong or partial set fails here;
+    * past the cap the same parity plus a continuous companion (`t = 0.5`) is a
+      route neither the SAT lane nor the CP engine can take, so the fold rows
+      must enumerate it.  Without this leg, a regression that made the CP row
+      answer everything would silently stop covering the rows encoding.
+
+    k runs to 13, one past the old 200 000-node truncation point of §11.29.
     """
     bad = 0
-    for k in range(1, 13):
-        text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
-                "constraint array_bool_xor(xs);\nsolve satisfy;\n" % (k, k))
-        blocks, marker, stats, result = run(text)
+    checks = 0
+    for k in range(1, 14):
         want = set(t for t in itertools.product([False, True], repeat=k)
                    if sum(1 for v in t if v) % 2 == 1)
-        got = set(blk["xs"] for blk in blocks if "xs" in blk)
+        variants = [("clauses/cp", "")]
+        if k > 8:
+            variants.append(("rows", "var 0.0..1.0: t;\nconstraint t = 0.5;\n"))
+        for lane, extra in variants:
+            text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                    "%sconstraint array_bool_xor(xs);\nsolve satisfy;\n"
+                    % (k, k, extra))
+            blocks, marker, stats, result = run(text)
+            got = set(blk["xs"] for blk in blocks if "xs" in blk)
+            problems = []
+            checks += 1
+            if got != want:
+                problems.append("solution set differs: printed=%d want=%d"
+                                % (len(got), len(want)))
+            if marker != "==========":
+                problems.append("marker=%s" % marker)
+            ivars = stats.get("intVariables")
+            if ivars is not None and lane == "clauses/cp" and k <= 8:
+                if int(ivars) != k:
+                    problems.append("lane: intVariables=%s want=%d (the clause "
+                                    "enumeration did not answer below the cap)"
+                                    % (ivars, k))
+            if problems:
+                bad += 1
+                print("%-9s array_bool_xor k=%-2d %-10s %s"
+                      % ("asserted", k, lane, "; ".join(problems)))
+    return bad, checks
+
+def past_cap_enumeration():
+    """Mixed parity past `SATC_XORCAP`, enumerated to the end (§11.32).
+
+    `array_bool_xor(xs)` plus a free integer companion is a model only the rows
+    lane could answer before the `-a` completeness gate stopped refusing every
+    model that declares a `var bool`; the MIP all-solutions catalog then needed
+    4.5 s for k = 12 and truncated at k = 13 (50 432 of 57 344 models, then
+    `=====UNKNOWN=====`).  The CP engine now answers it, so the complete set --
+    every odd-parity `xs` against every companion value -- is what a run must
+    print, and a truncation or a partial set fails here.
+    """
+    bad = 0
+    checks = 0
+    for k in (12, 13):
+        text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                "var 0..%d: c :: output_var;\n"
+                "constraint array_bool_xor(xs);\n"
+                "constraint int_le(c, %d);\nsolve satisfy;\n" % (k, k, k, k))
+        blocks, marker, stats, result = run(text)
+        want = set((xs, c) for xs in itertools.product([False, True], repeat=k)
+                   if sum(1 for v in xs if v) % 2 == 1 for c in range(k + 1))
+        got = set((blk["xs"], blk["c"]) for blk in blocks
+                  if "xs" in blk and "c" in blk)
         problems = []
+        checks += 1
         if got != want:
             problems.append("solution set differs: printed=%d want=%d"
                             % (len(got), len(want)))
         if marker != "==========":
             problems.append("marker=%s" % marker)
-        ivars = stats.get("intVariables")
-        if ivars is not None:
-            ivars = int(ivars)
-            if k <= 8 and ivars != k:
-                problems.append("lane: intVariables=%d want=%d (the clause "
-                                "enumeration did not answer below the cap)" % (ivars, k))
-            if k > 8 and ivars == k:
-                problems.append("lane: intVariables=%d -- below-cap enumeration "
-                                "answered past SATC_XORCAP" % ivars)
         if problems:
             bad += 1
-            print("%-9s array_bool_xor k=%-2d %s" % ("asserted", k, "; ".join(problems)))
-    return bad, 12
+            print("%-9s mixed parity k=%-2d %s"
+                  % ("past-cap", k, "; ".join(problems)))
+    return bad, checks
 
 
 def main():
@@ -234,8 +286,11 @@ def main():
     sweep_bad, sweep_checks = asserted_sweep()
     checks += sweep_checks
     failures += sweep_bad
+    mixed_bad, mixed_checks = past_cap_enumeration()
+    checks += mixed_checks
+    failures += mixed_bad
     print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x3 lanes + %d asserted-"
-          "parity sizes, seed=%d)"
+          "parity checks, seed=%d)"
           % (checks - failures, failures, n_models, sweep_checks, seed))
     return 0 if failures == 0 else 1
 

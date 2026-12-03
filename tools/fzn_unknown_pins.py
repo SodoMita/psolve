@@ -177,13 +177,11 @@ CASES = [
      "array [1..2] of var 1..3: q :: output_array([1..2]);\n"
      "constraint int_eq(q[1]*q[2], 4);\nsolve satisfy;\n", "UNKNOWN"),
     # ---- a canonical parity inside a *mixed* model (docs §11.29) -----------
-    # An all-Boolean model answers this on the SAT lane in 0.1 s (11.28).  Here
-    # an integer companion variable keeps the model out of that lane, so the CP
-    # fold does the work -- and its search reaches the node budget long before
-    # it enumerates the 8192 parity models.  That is a capability limit, not a
-    # wrong answer, and the pin is that the truncated enumeration stays UNKNOWN
-    # (no solution block, no `==========`) instead of being rounded up into a
-    # complete verdict.
+    # An all-Boolean model answers this on the SAT lane in 0.1 s (11.28); the
+    # integer companion keeps this one out of that lane.  The CP engine enumerates
+    # its 8192 parity models since §11.32, so `-n 2000` stops it part way: the pin
+    # is that the partial stream ends in UNKNOWN (no `==========`, and stderr
+    # naming the limit) instead of being rounded up into a complete verdict.
     ("parity_mixed_14_nodecap",
      "array [1..14] of var bool: xs :: output_array([1..14]);\n"
      "var 0..1: k :: output_var;\n"
@@ -194,14 +192,26 @@ CASES = [
 ]
 
 
-def classify(out, expect):
-    """Returns (ok, reason) for one run of `out` against the expected verdict."""
+def classify(out, expect, mode="single", stderr=""):
+    """Returns (ok, reason) for one run of `out` against the expected verdict.
+
+    An UNKNOWN never travels with `==========` or `=====UNSATISFIABLE=====`: those
+    claim a proof.  Blocks are different since §11.30 -- a `-a` enumeration stopped
+    by a node/time limit prints the models it genuinely found and then UNKNOWN, and
+    that is the honest partial stream (`tools/fzn_truncation_verify.py`).  So blocks
+    next to UNKNOWN are accepted exactly when the run was an enumeration and stderr
+    names the limit it hit; a model that could not be *encoded* must still print
+    none, and a single-solve UNKNOWN must print none either.
+    """
     blocks = out.count(BLOCK)
     has_unknown = UNKNOWN in out
     has_complete = COMPLETE in out
     has_unsat = UNSAT in out
-    if has_unknown and (blocks or has_complete or has_unsat):
-        return False, "UNKNOWN printed together with a solution/other verdict"
+    partial_ok = mode == "all" and has_unknown and "search truncated" in stderr
+    if has_unknown and (has_complete or has_unsat):
+        return False, "UNKNOWN printed together with a completion/UNSAT verdict"
+    if blocks and has_unknown and not partial_ok:
+        return False, "UNKNOWN printed together with a solution block"
     if expect == "SAT":
         if has_unknown or has_unsat:
             return False, "declined but the feature is supported"
@@ -216,7 +226,7 @@ def classify(out, expect):
         if not has_unsat:
             return False, "no UNSATISFIABLE line printed"
         return True, ""
-    if blocks:
+    if blocks and not partial_ok:
         return False, f"printed {blocks} solution block(s) for an unsupported feature"
     if has_complete or has_unsat:
         return False, "claimed a verdict other than UNKNOWN"
@@ -249,7 +259,7 @@ def main():
                       f"({tail}) -> WRONG")
                 wrong += 1
                 continue
-            good, why = classify(proc.stdout, expect)
+            good, why = classify(proc.stdout, expect, mode, proc.stderr)
             if good:
                 ok += 1
                 if verbose:

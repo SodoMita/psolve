@@ -331,17 +331,21 @@ models can still need many B&B nodes (a weak relaxation, not a wrong answer),
 and real-time CSPs are still better served by a propagation-based engine in the
 consuming project.
 
-### Known Phase 3 limitation: a parity next to an integer variable
+### Fixed in Phase 3: a parity next to an integer variable
 The Boolean SAT lane only takes models whose decision variables are all Boolean,
 so `bool_xor(xs, r)` in a model that also mentions an integer variable falls to
-the CP lane, whose parity fold is a chain of linear rows propagating from one
-end: the `-a` search needs about twice as many nodes per extra operand (13 311
-nodes at 10 operands, 61 439 at 12, the 200 000-node cap at 14), and past 13
-operands it declines instead of answering (docs/MINIZINC_ANALYSIS.md §11.29).
-Two ways out, both larger than an encoding change: a real parity propagator in
-the CP engine (count the assigned trues, force the last unassigned operand), or
-extracting the pure-Boolean sub-problem and handing it to the SAT lane, which
-needs a mixed-integer interface the lane deliberately does not have.
+the CP lane.  That used to enumerate at `2^k` nodes and decline past 13 operands;
+taking it apart found the CP `-a` completeness gate refusing every model that
+declares a `var bool` (bools are bounded implicitly, and the engine materialises
+their 0..1 domain anyway) plus a missing CP parity encoding.  Both are fixed:
+mixed parity now enumerates k = 14 (122 880 models) in 1.29 s and k = 13
+completely where it used to truncate at 50 432 of 57 344, and a mixed
+`array_bool_and` fold at k = 12 went from 7.11 s to 0.23 s
+(docs/MINIZINC_ANALYSIS.md §11.32, `tools/fzn_fold_lane_verify.py`).
+
+The remaining limit is the 200 000-node cap against the number of models: with a
+free companion at k = 16 the run prints 161 898 blocks and stops with an honest
+`=====UNKNOWN=====` (§11.30).  Raising it is a budget decision, not a fix.
 
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.

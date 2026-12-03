@@ -111,7 +111,10 @@ case("sat_all_timecap", parity(20), ("-a", "-t", "200"), (1, 10 ** 6))
 # The CP lane's `-a` budget, stopped *after* it printed models: the same missing
 # marker, so the pin is the same (8-queens has 92 models; -n 500 gets part way).
 case("cp_all_nodecap", queens(8), ("-a", "-n", "500"), (1, 91))
-case("cp_all_mixed_parity", parity_mixed(7), ("-a", "-n", "200"), 0)
+# The CP lane now *takes* a mixed parity model (it used to decline it: §11.32),
+# so a node cap truncates a stream that has already printed models -- the same
+# invariant as queens above, and the reason this used to expect zero blocks.
+case("cp_all_mixed_parity", parity_mixed(7), ("-a", "-n", "200"), (1, 64))
 def card_objective(n=10, total=5):
     """Many optima under an objective: `sum(x) = 5` maximising `x[1]` puts every
     assignment with `x[1] = 1` on the optimal set (C(n-1, total-1) of them), so a

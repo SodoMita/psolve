@@ -599,10 +599,14 @@ python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit
 # (CP/MIP rows) and with a continuous companion (LP/MIP rows) -- and compared
 # against the same brute force, with the answering lane asserted from the stats;
 # plus a sweep of the asserted array_bool_xor over
-# k = 1..12, which pins the SATC_XORCAP boundary and both encodings either side of
-# it.  Half a gate otherwise: every earlier repeated-element fold case fed the SAT
-# lane a pure-Boolean model, which is exactly how the 11.25 row bug stayed
-# invisible.
+# k = 1..13, which pins the SATC_XORCAP boundary and every encoding either side of
+# it (a continuous companion past the cap forces the rows leg, so a CP row that
+# swallowed everything would be caught).  Then the mixed-parity enumeration at
+# k = 12/13, which the CP lane only answers since 11.32 -- it used to truncate at
+# 50 432 of 57 344 models -- so a regression in the `-a` boolean gate or in the CP
+# parity row fails on the exact solution set.  Half a gate otherwise: every
+# earlier repeated-element fold case fed the SAT lane a pure-Boolean model, which
+# is exactly how the 11.25 row bug stayed invisible.
 python3 tools/fzn_fold_lane_verify.py || { echo "fzn_fold_lane_verify: FAIL"; exit 1; }
 # A truncated search is never a silent one (docs/MINIZINC_ANALYSIS.md 11.30):
 # `-a` used to print =====UNKNOWN===== only when it had printed *no* model, so a

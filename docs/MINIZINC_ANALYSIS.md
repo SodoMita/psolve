@@ -2063,18 +2063,104 @@ whole section is about. Operand counts run 0..4 with constants, repeated variabl
 references and mixed element kinds.
 
 The asserted one-argument `array_bool_xor(xs)` gets the same treatment as a
-sweep over k = 1..12: it is enumerated on the SAT lane up to `SATC_XORCAP` (8)
-operands and answered by the rows past the cap, so the sweep pins both encodings
-*and* the boundary (2^(k-1) models on both sides, and `intVariables` equal to k
-exactly when the clause enumeration answered).
+sweep over k = 1..13: it is enumerated on the SAT lane up to `SATC_XORCAP` (8)
+operands and past the cap by the CP parity row or the rows, so the sweep pins
+every encoding *and* the boundary (2^(k-1) models on every leg, and
+`intVariables` equal to k exactly when the clause enumeration answered).  The
+past-cap legs, and what changed there in 11.32, are described in 11.32.
 
-372 checks (120 models x 3 lanes + 12 asserted-parity sizes) in 0.7 s,
-`OK=372 WRONG=0`. Discriminating: on
+380 checks (120 models x 3 lanes + the 18 asserted-parity checks described in
+11.32) in 1.2 s, `OK=380 WRONG=0`. Discriminating: on
 `de1a2e7` -- the tree just before the 11.25 fix, which does have the canonical
 encoder -- it reports 9 wrong out of the first 11 models, e.g.
 `bool_and([x1, x1, x1, x1])` printing six models where four exist (the extra two
 are `b = false`, which a conjunction of all-true operands cannot have), and the
 SAT-lane variants of the canonical spelling declining to the rows at all.
+
+### 11.32 Enumeration of mixed Boolean models: two bugs, one behind the other
+
+11.29 ends with a mixed parity that needs about `2^k` nodes and declines under
+`-a` past 13 operands, and 11.31 with the fold rows as the encoding that answers
+it.  Taking that apart found two independent defects, and the second was hidden
+behind the first.
+
+**The `-a` completeness gate refused every model that declares a `var bool`.**
+Before the CP engine enumerates, it checks that every declared variable is
+finitely bounded (`if(!decl->has_lo || !decl->has_hi) return 0;`), because an
+enumeration over an unbounded domain cannot be proven complete.  A `var bool`
+carries no explicit bound in the declaration: the reader records its 0..1 domain
+in its own `has_bound[]` array (fzn.c, the set-membership loop), not in
+`decl->has_lo/has_hi` -- while the CP engine's own domain materialisation
+intersects every bool cell with 0..1 a few lines below the gate.  So the gate
+refused *any* model with a bool in it, and every mixed Boolean model was
+enumerated by the MIP all-solutions catalog instead.  Only `FZ_K_BOOL` is now
+exempt: a bool is bounded by construction.
+
+**The CP builder had no parity encoding.**  With the gate open, `array_bool_xor`
+still fell through to the row encoder, so the model went back to the MIP catalog.
+`CPK_PARITY` is a record `terms[0] <-> XOR(terms[1..n))` with (a) the result
+forced when every operand is fixed and the branch cut on disagreement, (b) the
+single free operand forced when the result is fixed, (c) operand domains narrowed
+to `0..1`, plus a `cp_verify` case (a kind missing from the verify switch is
+silently satisfied -- 11.20) and builder cases for all three spellings
+(`bool_xor(xs, r)`, `bool_xor(x, y, r)`, asserted `array_bool_xor(xs)`).
+
+Measured with both changes in place (`-s -a`, same model sets as before -- every
+gate below compares against brute force):
+
+| model                                   | before                        | after               |
+|-----------------------------------------|-------------------------------|---------------------|
+| `array_bool_and(xs, b)` + companion, k=12 | 53 248 models, 7.11 s, 114 687 nodes | 53 248, 0.23 s, 61 439 nodes |
+| asserted parity + companion, k=12        | 26 624 models, 4.54 s, 100 123 nodes | 26 624, 0.12 s, 34 815 nodes |
+| asserted parity + companion, k=13        | 50 432 of 57 344, then `=====UNKNOWN=====` at the 200 000-node cap (56.8 s) | 57 344, complete, 0.27 s |
+| asserted parity + companion, k=14        | truncated (>90 s)             | 122 880, complete, 1.29 s   |
+| asserted parity, no companion, k=15      | 8.4 s at k=14, ~4x per operand | 16 384 models, 0.20 s, 65 535 nodes |
+
+Without a companion the node count is now exactly `2^(k+1)-1` for k = 12..15, and
+the time grows linearly with the model count (2048 / 0.04 s, 4096 / 0.05 s,
+8192 / 0.09 s, 16384 / 0.20 s): one branch per enumerated model, which is the
+minimum a complete enumeration can do.  The 11.29 growth is gone because it was
+never a propagation problem -- it was the MIP catalog's.
+
+A method note worth keeping: measuring the parity row *alone* makes it look
+inert.  It is built, it propagates, and every `-a` run comes out bit-identical to
+the previous build -- because the gate above was refusing those models for an
+unrelated reason, so the rows lane answered both times.  The lane was established
+with a debug build (`fz_cp_try_body` returning 0 with a print after it, then 1),
+not inferred from identical output; two "identical" measurements in a row are a
+reason to check which code ran, not a result.
+
+The remaining limit is the same 200 000-node cap against the model count: with a
+free companion at k=16 the enumeration prints 161 898 blocks and stops with
+`=====UNKNOWN=====` and `search truncated after 200000 nodes ... no proven
+verdict` -- never `==========` (11.30, `tools/fzn_truncation_verify.py`, whose
+`cp_all_mixed_parity` case now expects a partial stream where it used to expect
+none, because the CP lane used to decline this model).
+
+Pinned by `tools/fzn_fold_lane_verify.py`:
+
+* `past_cap_enumeration()` -- mixed parity at k = 12 and 13, exact solution set
+  and completion marker.  Discriminating: on `a2bafcd` it reports
+  `mixed parity k=13 solution set differs: printed=50432 want=57344;
+  marker=====UNKNOWN=====`.
+* `asserted_sweep()` now runs k = 1..13: below `SATC_XORCAP` the plain Boolean
+  model must be answered by the clause enumeration (`intVariables == k`), past it
+  the plain model is the CP parity row's job (set equality), and past it the same
+  parity plus a continuous companion (`t = 0.5`) is a route neither the SAT lane
+  nor the CP engine can take, so the fold rows must enumerate that leg.  Without
+  the last leg, a regression that let the CP row answer everything would silently
+  stop covering the rows encoding -- the failure mode 11.31 exists for.
+
+380 checks in 1.2 s, `OK=380 WRONG=0`.
+
+The same distinction had to be carried into `tools/fzn_unknown_pins.py`.  Its
+`parity_mixed_14_nodecap` case pinned "UNKNOWN and no blocks" for a model the CP
+lane could not take at all; the CP engine now enumerates it, so `-n 2000` stops it
+part way -- models, then UNKNOWN, with the limit named on stderr.  `classify()`
+accepts blocks next to UNKNOWN exactly when the run was an `-a` enumeration *and*
+stderr names the limit (the 11.30 rule), and still rejects them for a single-solve
+UNKNOWN or a model that could not be encoded.  73/0 on both builds: the relaxation
+does not license anything the old build was doing wrong.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

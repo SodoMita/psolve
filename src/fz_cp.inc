@@ -261,6 +261,7 @@ typedef struct {
 #define CPK_DIFFNK 36  /* k-D no-overlap boxes: arr_terms=positions, terms=sizes
                           (n=nb*k box-major), nset=nb (k = n/nb), rhs=1 for the
                           nonstrict form (a box with a zero size may touch) */
+#define CPK_PARITY 37  /* terms[0] <-> XOR(terms[1..n)) of bools */
 /* the functional-graph constraint family sharing one FZOrbit digest */
 static int fg_kind(int k){ return k==CPK_ORBIT||k==CPK_ORBITTR||k==CPK_ORBITCL||k==CPK_ONCYCLE||k==CPK_ORBITCAP; }
 
@@ -1994,6 +1995,46 @@ static int cp_prop_oncycle(CP*cp,CPCR*c){
     return 0;
 }
 
+/* terms[0] <-> XOR(terms[1..n)) over Boolean operands.
+
+   Exact for 0/1 domains and nothing more: when every operand is fixed the result
+   is forced (or the branch is cut), and when the result is fixed with exactly one
+   operand still free, that operand is forced.  A term carrying an affine offset
+   is never forced (its parity is not a 0/1 convolution of the domain); it still
+   counts in the final check.  Without this constraint the same model was encoded
+   as a chain of pairwise-xor rows, which propagate the same information *through*
+   the auxiliaries but pay 2^k nodes for it; the propagator makes the search
+   branch on the model's own variables and leaves the minimum 2^(n-1) leaves. */
+static int cp_prop_parity(CP*cp,CPCR*c){
+    int n=c->n-1;
+    if(!c->terms[0].isc&&c->terms[0].off==0&&cp_intersect(cp,c->terms[0].v,0,1)) return 1;
+    int64_t parity=0; int unknown=-1, nunknown=0;
+    for(int i=1;i<=n;i++){
+        int64_t bv=0;
+        if(cp_term_value(cp,&c->terms[i],&bv)){
+            if(bv!=0&&bv!=1) return 1;                    /* not a Boolean operand */
+            parity^=(bv!=0);
+            continue;
+        }
+        if(c->terms[i].off!=0){ unknown=i; nunknown++; continue; }
+        if(cp_intersect(cp,c->terms[i].v,0,1)) return 1;
+        if(cp_term_value(cp,&c->terms[i],&bv)){ parity^=(bv!=0); continue; }
+        unknown=i; nunknown++;
+    }
+    int64_t ov=0; int outF=cp_term_value(cp,&c->terms[0],&ov);
+    if(nunknown==0){
+        if(outF) return ((ov!=0)==(parity!=0))?0:1;
+        if(c->terms[0].isc||c->terms[0].off!=0) return 0; /* cannot narrow further */
+        return cp_intersect(cp,c->terms[0].v,parity,parity);
+    }
+    if(nunknown==1&&outF&&!c->terms[0].isc&&c->terms[0].off==0&&
+       !c->terms[unknown].isc&&c->terms[unknown].off==0){
+        int64_t want=parity^((ov!=0)?(int64_t)1:(int64_t)0);
+        return cp_intersect(cp,c->terms[unknown].v,want,want);
+    }
+    return 0;
+}
+
 /* terms[0] <-> AND(terms[1..n)) over bools */
 static int cp_prop_and(CP*cp,CPCR*c){
     int n=c->n-1;
@@ -3712,6 +3753,43 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             for(int i=0;i<=narr;i++) if(!rec.terms[i].isc) referenced[rec.terms[i].v]=1;
             motivating=1;
         }
+        /* ---------- bool_xor / array_bool_xor: a parity propagator ----------
+           `array_bool_xor(xs)` is the asserted one-argument form (the result is
+           the constant 1), `bool_xor(xs, r)` the canonical array form and
+           `bool_xor(x, y, r)` the binary one.  All three used to fall through to
+           the row encoder, whose pairwise chain is exact but propagates through
+           auxiliaries: a 14-operand parity needed >200000 nodes to enumerate
+           under -a (docs/MINIZINC_ANALYSIS.md 11.29). */
+        else if(cp_pred_is(p,"bool_xor")||cp_pred_is(p,"array_bool_xor")){
+            int asserted=cp_pred_is(p,"array_bool_xor");
+            Lin *arr=NULL; int narr=0, bad=0, have_o=0; Lin ol; memset(&ol,0,sizeof ol);
+            if(asserted){
+                if(c->nargs<1){ok=0;break;}
+                if(parse_array(m,c->args[0],&arr,&narr)!=0){ok=0;break;}
+            } else if(c->nargs==2){
+                if(parse_array(m,c->args[0],&arr,&narr)!=0){ok=0;break;}
+                if(parse_lin(m,c->args[1],&ol)!=0){free_lins(arr,narr);ok=0;break;}
+                have_o=1;
+            } else if(c->nargs==3){
+                arr=(Lin*)psolve_calloc(2,sizeof(Lin)); narr=2;
+                if(parse_lin(m,c->args[0],&arr[0])!=0||
+                   parse_lin(m,c->args[1],&arr[1])!=0||
+                   parse_lin(m,c->args[2],&ol)!=0){ bad=1; lin_free(&ol); }
+                else have_o=1;
+                if(bad){ free_lins(arr,narr); ok=0; break; }
+            } else { ok=0; break; }
+            rec.kind=CPK_PARITY; rec.n=narr+1;
+            rec.terms=(CPT*)psolve_calloc((size_t)(narr+1),sizeof(CPT));
+            if(asserted){ rec.terms[0].isc=1; rec.terms[0].c=1; }
+            else if(cp_term_from_lin(&ol,&rec.terms[0])!=0) bad=1;
+            for(int i=0;i<narr&&!bad;i++)
+                if(cp_term_from_lin(&arr[i],&rec.terms[i+1])!=0) bad=1;
+            if(have_o) lin_free(&ol);
+            free_lins(arr,narr);
+            if(bad){ psolve_free(rec.terms); ok=0; break; }
+            for(int i=0;i<=narr;i++) if(!rec.terms[i].isc) referenced[rec.terms[i].v]=1;
+            motivating=1;
+        }
         else {
             ok=0; /* unsupported predicate */
         }
@@ -3865,6 +3943,7 @@ static int cp_propagate(CP*cp,CPCR*cr,int nc){
                 case CPK_ORBITCAP: r=cp_prop_orbit_gen(cp,&cr[i],3); break;
                 case CPK_ONCYCLE: r=cp_prop_oncycle(cp,&cr[i]); break;
                 case CPK_AND: r=cp_prop_and(cp,&cr[i]); break;
+                case CPK_PARITY: r=cp_prop_parity(cp,&cr[i]); break;
                 case CPK_CIRCUIT: r=cp_prop_circuit(cp,&cr[i]); break;
             }
             if(r==1) return 1;
@@ -4076,6 +4155,11 @@ static int cp_verify(const CP*cp,CPCR*cr,int nc,const double*outx){
             int64_t ov=cp_term_out(&r->terms[0],outx), and=1;
             for(int i=1;i<r->n;i++){ if(cp_term_out(&r->terms[i],outx)!=1){ and=0; break; } }
             if(ov!=and) return 0;
+        }
+        else if(r->kind==CPK_PARITY){
+            int64_t ov=cp_term_out(&r->terms[0],outx), par=0;
+            for(int i=1;i<r->n;i++) par^=(cp_term_out(&r->terms[i],outx)!=0);
+            if((ov!=0)!=par) return 0;
         }
     }
     return 1;
@@ -5575,7 +5659,16 @@ static int fz_cp_try_body(const FZModel*m,FZSolution*sol){
         for(int d=0;d<m->ndecl;d++){ FZDecl*decl=&m->decls[d];
             if(!decl->is_var||decl->base_idx<0||decl->is_alias) continue;
             if(decl->kind==FZ_K_FLOAT) return 0;
-            if(!decl->has_lo || !decl->has_hi) return 0;
+            /* A `var bool` carries no explicit bound in the declaration, but its
+               domain is implicitly 0..1 and the domain materialisation below
+               intersects every bool cell with 0..1 anyway.  Requiring has_lo &&
+               has_hi here therefore refused *every* model that declares a bool
+               under -a, which sent every mixed Boolean model to the MIP
+               all-solutions catalog; the gate is about provable completeness,
+               and a bool is bounded by construction. */
+            if(!decl->has_lo || !decl->has_hi){
+                if(decl->kind!=FZ_K_BOOL) return 0;
+            }
         }
     }
     /* CP only handles integer models */
