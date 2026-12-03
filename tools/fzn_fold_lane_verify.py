@@ -116,6 +116,44 @@ def model(op, elems, nvars, companion=None):
     return "\n".join(lines) + "\n"
 
 
+def asserted_sweep():
+    """`array_bool_xor(xs)` -- the asserted parity, which has *one* argument.
+
+    It is enumerated on the SAT lane up to `SATC_XORCAP` (8) operands and answered
+    by the fold rows past the cap, so a sweep across the boundary pins both
+    encodings and the boundary itself: the counts are 2^(k-1) on both sides, and
+    the answering lane is asserted from the stats (`intVariables` equals the
+    operand count exactly when the clause enumeration answered).
+    """
+    bad = 0
+    for k in range(1, 13):
+        text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                "constraint array_bool_xor(xs);\nsolve satisfy;\n" % (k, k))
+        blocks, marker, stats, result = run(text)
+        want = set(t for t in itertools.product([False, True], repeat=k)
+                   if sum(1 for v in t if v) % 2 == 1)
+        got = set(blk["xs"] for blk in blocks if "xs" in blk)
+        problems = []
+        if got != want:
+            problems.append("solution set differs: printed=%d want=%d"
+                            % (len(got), len(want)))
+        if marker != "==========":
+            problems.append("marker=%s" % marker)
+        ivars = stats.get("intVariables")
+        if ivars is not None:
+            ivars = int(ivars)
+            if k <= 8 and ivars != k:
+                problems.append("lane: intVariables=%d want=%d (the clause "
+                                "enumeration did not answer below the cap)" % (ivars, k))
+            if k > 8 and ivars == k:
+                problems.append("lane: intVariables=%d -- below-cap enumeration "
+                                "answered past SATC_XORCAP" % ivars)
+        if problems:
+            bad += 1
+            print("%-9s array_bool_xor k=%-2d %s" % ("asserted", k, "; ".join(problems)))
+    return bad, 12
+
+
 def main():
     n_models = int(sys.argv[1]) if len(sys.argv) > 1 else 120
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 20261215
@@ -184,8 +222,12 @@ def main():
                     print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d, seed=%d)"
                           % (checks - failures, failures, checks // 2, seed))
                     return 1
-    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x2 lanes, seed=%d)"
-          % (checks - failures, failures, n_models, seed))
+    sweep_bad, sweep_checks = asserted_sweep()
+    checks += sweep_checks
+    failures += sweep_bad
+    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x2 lanes + %d asserted-"
+          "parity sizes, seed=%d)"
+          % (checks - failures, failures, n_models, sweep_checks, seed))
     return 0 if failures == 0 else 1
 
 

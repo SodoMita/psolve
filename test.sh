@@ -597,9 +597,11 @@ python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit
 # The same fold on *both* lanes (docs/MINIZINC_ANALYSIS.md 11.31): each random
 # model is built twice -- pure Boolean (SAT lane) and with an integer companion
 # (CP/MIP rows) -- and compared against the same brute force, with the answering
-# lane asserted from the stats.  Half a gate otherwise: every earlier repeated-
-# element fold case fed the SAT lane a pure-Boolean model, which is exactly how
-# the 11.25 row bug stayed invisible.
+# lane asserted from the stats; plus a sweep of the asserted array_bool_xor over
+# k = 1..12, which pins the SATC_XORCAP boundary and both encodings either side of
+# it.  Half a gate otherwise: every earlier repeated-element fold case fed the SAT
+# lane a pure-Boolean model, which is exactly how the 11.25 row bug stayed
+# invisible.
 python3 tools/fzn_fold_lane_verify.py || { echo "fzn_fold_lane_verify: FAIL"; exit 1; }
 # A truncated search is never a silent one (docs/MINIZINC_ANALYSIS.md 11.30):
 # `-a` used to print =====UNKNOWN===== only when it had printed *no* model, so a

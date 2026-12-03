@@ -2061,7 +2061,14 @@ other encoding would silently stop being covered, which is the failure mode this
 whole section is about. Operand counts run 0..4 with constants, repeated variable
 references and mixed element kinds.
 
-240 checks (120 models x 2 lanes) in 0.5 s, `OK=240 WRONG=0`. Discriminating: on
+The asserted one-argument `array_bool_xor(xs)` gets the same treatment as a
+sweep over k = 1..12: it is enumerated on the SAT lane up to `SATC_XORCAP` (8)
+operands and answered by the rows past the cap, so the sweep pins both encodings
+*and* the boundary (2^(k-1) models on both sides, and `intVariables` equal to k
+exactly when the clause enumeration answered).
+
+252 checks (120 models x 2 lanes + 12 asserted-parity sizes) in 0.7 s,
+`OK=252 WRONG=0`. Discriminating: on
 `de1a2e7` -- the tree just before the 11.25 fix, which does have the canonical
 encoder -- it reports 9 wrong out of the first 11 models, e.g.
 `bool_and([x1, x1, x1, x1])` printing six models where four exist (the extra two
