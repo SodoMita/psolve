@@ -2452,6 +2452,64 @@ and a reason.  Both are discriminating: on `4099638` the empty-domain test repor
 `exit 1 with no verdict` (the two `var opt` forms) and `printed 4 solution block(s)
 for an unsupported feature` (the parameter form).
 
+### 11.37 An element subscripts with the array's index set, not with a constant (2026-11-25)
+
+`array_var_int_element(i, x, c)` means `c = x[i]`, and `i` ranges over *`x`'s* index
+set.  Both encoders instead carried a constant offset -- `1` for the plain forms, `0`
+for the `_nonshifted` ones -- and never looked at the array argument's declaration.
+For the two commonest shapes that is invisible (`array [1..3]` with the plain form,
+`array [0..2]` with `_nonshifted`), which is why it survived: the tests were shaped
+like the bug.  Every other combination answered a *shifted* model.
+
+With `array [1..3] of var 1..3: x` fixed to `[2,3,1]`:
+
+    array_var_int_element_nonshifted(i, x, c)   answered  i=1,c=3  i=2,c=1
+                                                truth     i=1,c=2  i=2,c=3  i=3,c=1
+
+-- off by one *and* missing a model, because the subscript `i - 0` ran off the end of
+the array for `i=3`.  Over `array [2..4]` the plain form answered `(2,3),(3,1)` where
+the truth is `(2,2),(3,3),(4,1)`, and the parameter form `array_int_element(i, p, c)`
+answered `(2,8),(3,9)` for `p=[7,8,9]`.  A pure-Boolean model (`array_var_bool_element`
+over `array [0..1]`) reached the same defect through the CP lane, which holds its own
+copy of the constant: one model, `i=1`, where the truth has two.
+
+The subscript is `i - index_lo(array)`, and `index_lo` comes from the declaration.
+`fz_array_arg_lo` resolves a bare array-identifier argument (`fz.c`'s
+`find_decl_scalar`) and returns the declared lower bound; an inline literal is `1..n`
+by FlatZinc convention, and anything that is not a bare name (a nested call, a
+`[...]` literal) keeps the convention.  Both lanes -- the row encoder in `src/fzn.c`
+and the CP encoder in `src/fz_cp.inc` -- now build the offset from that value, so
+`_nonshifted` is right on `[0..2]`, `[1..3]` and `[2..4]`, and the `gecode_*_element`
+forms are untouched because they carry the offset as an explicit argument.
+
+What the plain forms do over a non-1-based array is the other half of the fix.  The
+plain `array_*_element` builtins are specified for a 1-based array -- that is exactly
+why the `_nonshifted` spellings exist, "with MiniZinc index set" (`array_var_int_element`
+in `flatzinc_builtins.mzn` has no index-set parameter at all) -- and MiniZinc emits a
+re-indexed alias when it needs to.  So a plain form over `array [2..4]` is not a model
+this bridge has to accept by position: encoding it as `i - 1` would answer the shifted
+model that was the bug.  It declines instead, naming the predicate, the declaration and
+the lower bound, and the model answers `=====UNKNOWN=====`:
+
+    flatzinc: array_var_int_element needs a 1-based array, but "x" is indexed from 0
+    (use the _nonshifted form): no verdict
+
+That is the same rule the rest of the bridge follows: one model means one thing on
+every lane, and a shape that has no exact encoding declines instead of answering a
+different model.  Nothing MiniZinc or Gecode emits is lost: their plain-form arrays are
+1-based.
+
+Gate: `test_element_uses_the_declared_index_set` in `tools/fzn_semantics_test.py` --
+four index sets (`1..3`, `0..2`, `2..4`, `7..9`) x `array_var_int_element` and
+`array_int_element` (plain and `_nonshifted`) x three lanes' array element
+(`array_var_bool_element` over `1..2`, `0..1`, `2..3`), each enumerated with `-s -a`
+against the exact model set, plus the decline cases (exit 0, `UNKNOWN`, no model block,
+predicate named on stderr) and a literal-array control that must stay 1-based.  It is
+discriminating: on `c428c87` it reports
+
+    array_var_int_element_nonshifted over array [1..3] gave [(1, '3'), (2, '1')],
+    want [(1, '2'), (2, '3'), (3, '1')]
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

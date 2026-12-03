@@ -3039,7 +3039,17 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             int na=(gec||is_ort)?4:3;
             if(c->nargs<na){ok=0;break;}
             int idx_arg=0, off_arg=1, arr_arg=(gec||is_ort)?2:1, val_arg=(gec||is_ort)?3:2;
-            long offset= nonshifted?0:1;
+            /* The array's declared lower bound, not a constant: see
+               fz_array_arg_lo in fzn.c.  A plain `array_*_element` over an array
+               that is not 1-based has no position-based encoding here. */
+            long alo=1;
+            if(fz_array_arg_lo(m,c->args[arr_arg],&alo)!=0){ok=0;break;}
+            if(!nonshifted&&!gec&&alo!=1){
+                FZ_SAY("flatzinc: %s needs a 1-based array, but \"%s\" is indexed from %ld "
+                       "(use the _nonshifted form): no verdict\n",p,c->args[arr_arg],alo);
+                ok=0;break;
+            }
+            long offset=alo;
             if(gec){ Lin ol; if(parse_lin(m,c->args[off_arg],&ol)!=0){ok=0;break;} if(ol.n==0&&isfinite(ol.constant)&&ol.constant==rint(ol.constant)&&fabs(ol.constant)<=(double)CP_BIG){offset=(long)llround(ol.constant);} else {lin_free(&ol);ok=0;break;} lin_free(&ol); }
             if(is_ort){
                 /* ortools_array_*_element(idx, index_set_of_x, x, c):

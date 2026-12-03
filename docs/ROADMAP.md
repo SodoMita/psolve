@@ -398,6 +398,18 @@ silent drop in the declaration reader itself: `var 1..2..3: z` kept the domain
 `1..2` and discarded the `..3`, because leftovers before the `;` fell into the
 generic "unknown item" skip.  A declaration now has to end with `;`.
 
+The next audit started from the enumerator's output rather than the reader, and found
+a class of *wrong answers* rather than silent drops: both element encoders carried a
+constant offset (1 for `array_*_element`, 0 for `_nonshifted`) instead of the array
+argument's declared index set, so any declared array that is not shaped like the test
+was shifted and lost models -- `_nonshifted` over `array [1..3]` fixed to `[2,3,1]`
+answered `i=1 -> c=3` and dropped `i=3`, the plain form over `array [2..4]` answered
+`(2,3),(3,1)` for the true `(2,2),(3,3),(4,1)`, and a pure-Boolean model hit the same
+copy of the bug in the CP lane.  The offset is now `index_lo` of the array argument
+(`fz_array_arg_lo`), in both lanes; a plain form over a non-1-based array declines by
+name rather than answering a shifted model, since the plain builtins are specified for
+1-based arrays and that is what the `_nonshifted` spellings exist for (§11.37).
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

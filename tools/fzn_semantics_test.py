@@ -1992,6 +1992,116 @@ def test_cp_gecode_offset() -> None:
                 f"variable-offset element wrong witness i={iv} v={vv}:\n{out}")
 
 
+def test_element_uses_the_declared_index_set() -> None:
+    """``array_*_element`` subscripts with the array's own index set.
+
+    Every lane hardcoded the offset -- 1 for the plain forms, 0 for
+    ``_nonshifted`` -- and never looked at the array argument's declaration, so
+    any declared index set other than 1..n was silently *shifted*: with
+    ``array [1..3] of var 1..3: x`` fixed to [2,3,1],
+    ``array_var_int_element_nonshifted(i, x, c)`` answered i=1 -> c=3 and lost
+    i=3 altogether, and over ``array [2..4]`` the plain form answered
+    (2,3),(3,1) where the truth is (2,2),(3,3),(4,1).  One model has to mean one
+    thing: the subscript is ``i - index_lo(array)``, and a plain form whose
+    array is not 1-based (the contract MiniZinc guarantees) declines instead of
+    answering a shifted model.
+    """
+    INT_EL = """array [{r}] of var 1..3: x :: output_array([{r}]);
+var {r}: i :: output_var;
+var 1..3: c :: output_var;
+constraint {p}(i, x, c);
+constraint int_eq(x[{lo}], 2);
+constraint int_eq(x[{mid}], 3);
+constraint int_eq(x[{hi}], 1);
+solve satisfy;
+"""
+    PARAM_EL = """array [{r}] of int: p = [7, 8, 9];
+var {r}: i :: output_var;
+var 7..9: c :: output_var;
+constraint {p}(i, p, c);
+solve satisfy;
+"""
+    BOOL_EL = """array [{r}] of var bool: b :: output_array([{r}]);
+var {r}: i :: output_var;
+var bool: c :: output_var;
+constraint {p}(i, b, c);
+constraint bool_eq(b[{lo}], true);
+constraint bool_eq(b[{hi}], false);
+solve satisfy;
+"""
+
+    def pairs(out: str) -> set:
+        got = set()
+        for blk in out.split("----------"):
+            m_i = re.search(r"^i = (-?\d+);$", blk, re.M)
+            m_c = re.search(r"^c = (-?\d+|true|false);$", blk, re.M)
+            if m_i and m_c:
+                got.add((int(m_i.group(1)), m_c.group(1)))
+        return got
+
+    spans = ("1..3", "0..2", "2..4", "7..9")
+    for span in spans:
+        lo = int(span.split("..")[0])
+        src = INT_EL.format(r=span, p="array_var_int_element_nonshifted",
+                            lo=lo, mid=lo + 1, hi=lo + 2)
+        want = {(lo, "2"), (lo + 1, "3"), (lo + 2, "1")}
+        got = pairs(run_model(src, "-s", "-a"))
+        require(got == want,
+                f"array_var_int_element_nonshifted over array [{span}] gave {sorted(got)}, "
+                f"want {sorted(want)}")
+        # the plain form is the same element over a 1-based array
+        src = INT_EL.format(r=span, p="array_var_int_element", lo=lo, mid=lo + 1, hi=lo + 2)
+        rc, out, err = run_model_full(src, "-s", "-a")
+        got = pairs(out)
+        if lo == 1:
+            require(got == want,
+                    f"array_var_int_element over array [1..3] gave {sorted(got)}, want {sorted(want)}")
+        else:
+            require(got == set() and "=====UNKNOWN=====" in out,
+                    f"array_var_int_element over array [{span}] must decline, not shift; got {sorted(got)}")
+            require("array_var_int_element" in err,
+                    f"declined element must name the constraint on stderr, stderr={err!r}")
+
+    for span in spans:
+        lo = int(span.split("..")[0])
+        src = PARAM_EL.format(r=span, p="array_int_element_nonshifted")
+        want = {(lo, "7"), (lo + 1, "8"), (lo + 2, "9")}
+        got = pairs(run_model(src, "-s", "-a"))
+        require(got == want,
+                f"array_int_element_nonshifted over array [{span}] gave {sorted(got)}, "
+                f"want {sorted(want)}")
+    src = PARAM_EL.format(r="2..4", p="array_int_element")
+    rc, rc_out, err = run_model_full(src, "-s", "-a")
+    require("=====UNKNOWN=====" in rc_out and "array_int_element" in err,
+            f"array_int_element over array [2..4] must decline; stdout={rc_out!r} stderr={err!r}")
+
+    for span in ("1..2", "0..1", "2..3"):
+        lo, hi = (int(t) for t in span.split(".."))
+        for pred in ("array_var_bool_element", "array_var_bool_element_nonshifted"):
+            src = BOOL_EL.format(r=span, p=pred, lo=lo, hi=hi)
+            rc, out, err = run_model_full(src, "-s", "-a")
+            got = pairs(out)
+            if pred.endswith("_nonshifted") or lo == 1:
+                want = {(lo, "true"), (hi, "false")}
+                require(got == want,
+                        f"{pred} over array [{span}] gave {sorted(got)}, want {sorted(want)}")
+            else:
+                require(got == set() and "=====UNKNOWN=====" in out,
+                        f"{pred} over array [{span}] must decline, not shift; got {sorted(got)}")
+
+    # an inline literal is 1..n for both spellings
+    LIT = """var 1..3: i :: output_var;
+var 7..9: c :: output_var;
+constraint {p}(i, [7, 8, 9], c);
+solve satisfy;
+"""
+    for pred in ("array_int_element", "array_int_element_nonshifted"):
+        got = pairs(run_model(LIT.format(p=pred), "-s", "-a"))
+        want = {(1, "7"), (2, "8"), (3, "9")}
+        require(got == want,
+                f"{pred} over the literal [7,8,9] gave {sorted(got)}, want {sorted(want)}")
+
+
 def test_cp_variable_element_differential() -> None:
     """Randomized array_var_int_element instances vs brute force.
 
@@ -2758,6 +2868,7 @@ def main() -> int:
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()
         test_cp_gecode_offset()
+        test_element_uses_the_declared_index_set()
         test_cp_variable_element_differential()
         test_cp_allsolutions_reif_clause()
         test_scalar_products()

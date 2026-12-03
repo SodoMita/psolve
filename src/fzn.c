@@ -479,6 +479,37 @@ static FZDecl*find_decl_scalar(FZModel*m,const char*name){
     return (d&&!d->is_set)?d:NULL;
 }
 
+/* The declared lower bound of an element array argument.
+
+   A declared array keeps its own index set (`array [2..4] of var int: x`), and the
+   `*_nonshifted` element forms subscript with exactly that set -- so the offset the
+   encoder needs is the declaration's, not a constant.  Every lane used to hardcode
+   1 for the plain forms and 0 for `_nonshifted`, which is right only for the two
+   commonest shapes and silently shifts every restriction for the others: with
+   `array [1..3] of var 1..3: x` fixed to [2,3,1],
+   `array_var_int_element_nonshifted(i, x, c)` answered i=1 -> c=3 (x[2]) and
+   dropped i=3 entirely.  An inline literal is 1..n by FlatZinc convention.
+   Returns 0 with *lo set, or -1 when the text names a declaration that is not an
+   array (the caller declines that separately). */
+static int fz_array_arg_lo(FZModel*m,const char*text,long*lo){
+    *lo=1;
+    while(*text==' '||*text=='\t')text++;
+    size_t n=strlen(text);
+    while(n&&(text[n-1]==' '||text[n-1]=='\t'))n--;
+    if(n==0||n>=128)return 0;
+    for(size_t i=0;i<n;i++){
+        char ch=text[i];
+        if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_'))return 0;
+    }
+    char name[128];
+    memcpy(name,text,n);name[n]=0;
+    FZDecl*d=find_decl_scalar(m,name);
+    if(!d)return 0;
+    if(!d->is_array)return -1;
+    *lo=(long)d->index_lo;
+    return 0;
+}
+
 static int is_kw(const char*s,const char*k){return s&&strcmp(s,k)==0;}
 
 /* Extract scalar literals used in declaration domains.  A FlatZinc array
@@ -4274,7 +4305,18 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
         int idx_arg = 0, off_arg = 1, arr_arg = gec ? 2 : 1, val_arg = gec ? 3 : 2;
         if(c->nargs < (gec ? 4 : 3)) return -1;
         Lin il; if(parse_lin(m,c->args[idx_arg],&il)!=0) return -1;
-        double offset = nonshifted ? 0.0 : 1.0;
+        /* Subscript with the array's own lower bound (see fz_array_arg_lo).  The
+           plain `array_*_element` forms are defined over a 1-based array; when the
+           declared index set is not 1..n, encoding it as a position would shift
+           every restriction, so decline and say which form is meant. */
+        long alo = 1;
+        if(fz_array_arg_lo(m,c->args[arr_arg],&alo)!=0){lin_free(&il);return 1;}
+        if(!nonshifted&&!gec&&alo!=1){
+            FZ_SAY("flatzinc: %s needs a 1-based array, but \"%s\" is indexed from %ld "
+                   "(use the _nonshifted form): no verdict\n",p,c->args[arr_arg],alo);
+            lin_free(&il);return 1;
+        }
+        double offset = (double)alo;
         if(gec){
             Lin ol; if(parse_lin(m,c->args[off_arg],&ol)!=0){lin_free(&il);return -1;}
             if(ol.n!=0||ol.constant!=rint(ol.constant)){lin_free(&ol);lin_free(&il);return 1;}
