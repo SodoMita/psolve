@@ -80,6 +80,23 @@ int main(void)
           "constraint int_le(x1, x2);\n"
           "var 9..: oops;\n"
           "solve satisfy;\n", 1 },
+        /* a parameter's value comes from its initialiser or the file is not
+           answerable: a missing one, an array one, a variable one, a fractional
+           int one and a literal that disagrees with the declared extent all
+           rejected instead of defining zero (11.39/11.40) */
+        { "int: p;\nvar 0..9: k;\nconstraint int_eq(k, p);\nsolve satisfy;\n", 1 },
+        { "int: p = [1, 2];\nvar 0..9: k;\nconstraint int_eq(k, p);\nsolve satisfy;\n", 1 },
+        { "var 1..5: q;\nint: p = q;\nvar 0..9: k;\nconstraint int_eq(k, p);\nsolve satisfy;\n", 1 },
+        { "int: p = 3.7;\nvar 0..9: k;\nconstraint int_eq(k, p);\nsolve satisfy;\n", 1 },
+        { "array [1..4] of int: p = [7, 8, 9];\nvar 0..9: k;\nconstraint int_eq(k, p[1]);\nsolve satisfy;\n", 1 },
+        { "array [1..2] of int: p = [1.5, 2.5];\nvar 0..9: k;\nconstraint int_eq(k, p[1]);\nsolve satisfy;\n", 1 },
+        /* the shapes that must still parse */
+        { "int: p = 7 + 1;\nvar 0..9: k :: output_var;\nconstraint int_eq(k, p);\nsolve satisfy;\n", 0 },
+        { "array [1..3] of int: p = array1d(1..3, [7, 8, 9]);\n"
+          "array [1..3] of int: r = p;\nvar 1..3: i :: output_var;\n"
+          "var 0..9: c :: output_var;\nconstraint array_int_element(i, r, c);\nsolve satisfy;\n", 0 },
+        { "array [1..0] of int: p = [];\nvar 0..1: k :: output_var;\n"
+          "constraint int_eq(k, 1);\nsolve satisfy;\n", 0 },
         /* well-formed set declarations: both buffers a set decl owns (the
            universe mask and, for a parameter, the membership block) used to be
            left behind by fz_model_free -- three bytes per `set of 1..3` */

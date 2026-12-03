@@ -1491,6 +1491,13 @@ int fz_read(const char*path,FZModel*m)
                                 d->n=0;
                                 psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
                             }
+                            if(d->kind==FZ_K_INT&&fabs(arr[q].constant-rint(arr[q].constant))>1e-9){   /* TOLSHEET TOL-FZN-INTCONST */
+                                free_lins(arr,narr);
+                                psolve_free(d->par);d->par=NULL;
+                                psolve_free(d->par_int);d->par_int=NULL;
+                                d->n=0;
+                                psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                            }
                             d->par[q]=arr[q].constant;
                             d->par_int[q]=(int)llround(arr[q].constant);
                         }
@@ -1507,11 +1514,38 @@ int fz_read(const char*path,FZModel*m)
                         else {d->alias_idx[0]=l.idx[0];d->base_idx=l.idx[0];}
                         lin_free(&l);
                     } else {
-                        d->n=1;d->par=(double*)psolve_calloc(1,sizeof(double));d->par_int=(int*)psolve_calloc(1,sizeof(int));
-                        Lin l;if(parse_lin(m,rhs,&l)==0){d->par[0]=l.constant;d->par_int[0]=(int)llround(l.constant);lin_free(&l);}
+                        /* A scalar parameter's value is the initialiser, or there is
+                           no model: this used to keep `calloc`'s zero whenever the
+                           initialiser did not parse, and to keep only the constant
+                           part whenever it mentioned a variable, so `int: p = [1,2];`,
+                           `float: f = [1.0];` and `int: p = q;` (q a variable) each
+                           defined p = 0 and answered from it -- the same fabrication
+                           §11.39 removed for arrays.  A parameter defined by a
+                           variable is not FlatZinc at all; a fractional value for an
+                           integer parameter is not representable. */
+                        Lin l;memset(&l,0,sizeof(l));
+                        int bad=(parse_lin(m,rhs,&l)!=0)||l.n!=0||!isfinite(l.constant);
+                        if(!bad&&d->kind==FZ_K_INT&&fabs(l.constant-rint(l.constant))>1e-9)bad=1;   /* TOLSHEET TOL-FZN-INTCONST */
+                        if(bad){
+                            lin_free(&l);
+                            psolve_free(rhs);free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                        }
+                        d->n=1;
+                        d->par=(double*)psolve_malloc(sizeof(double));
+                        d->par_int=(int*)psolve_malloc(sizeof(int));
+                        d->par[0]=l.constant;d->par_int[0]=(int)llround(l.constant);
+                        lin_free(&l);
                     }
                     psolve_free(rhs);ti=(j<nt?j+1:j);
                     continue;
+                }
+                /* A parameter's value can only come from an initialiser, so a
+                   parameter declaration without one is a file this bridge cannot
+                   answer: `d->par` stays unallocated and every later read of the name
+                   invented 0, which is the same fabrication as §11.39 in its purest
+                   form (`int: p;` answered p = 0). */
+                if(!is_var){
+                    free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
                 }
                 /* A declaration without an initializer owns one scalar or the
                    complete declared array extent.  The old reader reset arrays

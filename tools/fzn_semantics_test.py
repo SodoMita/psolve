@@ -1992,6 +1992,58 @@ def test_cp_gecode_offset() -> None:
                 f"variable-offset element wrong witness i={iv} v={vv}:\n{out}")
 
 
+def test_parameter_values_come_from_the_initialiser() -> None:
+    """A parameter has the value the file gives it, or the file is not answerable.
+
+    The scalar branch kept `calloc`'s zero whenever the initialiser did not parse
+    and kept only the *constant part* whenever it mentioned a variable, so
+    ``int: p = [1, 2];``, ``float: f = [1.0];`` and ``int: p = q;`` (q a variable)
+    each defined p = 0 and answered from it; a parameter with no initialiser at all
+    left `d->par` unallocated and every read of the name invented 0 as well.  An
+    integer parameter whose initialiser is fractional was silently rounded.  These
+    are the same fabrication §11.39 removed for arrays: the bridge cannot answer a
+    model whose parameter the file does not define, so it declines to read it.
+    """
+    reject = [
+        ("no initialiser", "int: p;\nvar 0..9: k :: output_var;\nconstraint int_eq(k, p);\nsolve satisfy;\n"),
+        ("array initialiser", "int: p = [1, 2];\nvar 0..9: k :: output_var;\n"
+                              "constraint int_eq(k, p);\nsolve satisfy;\n"),
+        ("float initialiser on int", "float: f = [1.0];\nvar 0.0..9.0: y :: output_var;\n"
+                                     "constraint float_eq(y, f);\nsolve satisfy;\n"),
+        ("defined by a variable", "var 1..5: q :: output_var;\nint: p = q;\n"
+                                  "var 0..9: k :: output_var;\nconstraint int_eq(k, p);\nsolve satisfy;\n"),
+        ("fractional int parameter", "int: p = 3.7;\nvar 0..9: k :: output_var;\n"
+                                     "constraint int_eq(k, p);\nsolve satisfy;\n"),
+        ("fractional int array", "array [1..2] of int: p = [1.5, 2.5];\n"
+                                 "var 0..9: k :: output_var;\nconstraint int_eq(k, p[1]);\nsolve satisfy;\n"),
+        ("array without initialiser", "array [1..2] of int: p;\nvar 0..9: k :: output_var;\n"
+                                      "constraint int_eq(k, p[1]);\nsolve satisfy;\n"),
+    ]
+    for name, src in reject:
+        rc, out, err = run_model_full(src, "-s", "-a")
+        require(rc == 1, f"{name}: expected a read error, got rc={rc}\nstdout:\n{out}")
+        require("=====" not in out and "----------" not in out,
+                f"{name}: a rejected model must not print a verdict or a model\n{out}")
+        require("cannot read" in err, f"{name}: the rejection must say so on stderr, got {err!r}")
+
+    accept = [
+        ("integer literal", "int: p = 8;\n", "k = 8;"),
+        ("negative literal", "int: p = -3;\n", "k = -3;"),
+        ("folded expression", "int: p = 7 + 1;\n", "k = 8;"),
+        ("defined by another parameter", "int: q = 5;\nint: p = q;\n", "k = 5;"),
+    ]
+    for name, decl, want in accept:
+        out = run_model(decl + "var -9..9: k :: output_var;\nconstraint int_eq(k, p);\nsolve satisfy;\n",
+                        "-s", "-a")
+        require(want in out, f"{name}: parameter initialiser lost, want {want}\n{out}")
+    out = run_model("float: f = 2;\nvar 0.0..9.0: y :: output_var;\n"
+                    "constraint float_eq(y, f);\nsolve satisfy;\n", "-s")
+    require("y = 2;" in out, f"an integer literal on a float parameter failed:\n{out}")
+    out = run_model("float: f = 1.5;\nvar 0.0..9.0: y :: output_var;\n"
+                    "constraint float_eq(y, f);\nsolve satisfy;\n", "-s")
+    require("y = 1.5;" in out, f"a float parameter failed:\n{out}")
+
+
 def test_parameter_array_initialisers() -> None:
     """A parameter array's values and length come from the initialiser, parsed.
 
@@ -3040,6 +3092,7 @@ def main() -> int:
         test_cp_minmax_constant_operands()
         test_fractional_lattice_relations()
         test_cp_gecode_offset()
+        test_parameter_values_come_from_the_initialiser()
         test_parameter_array_initialisers()
         test_indexed_array_literals()
         test_element_uses_the_declared_index_set()

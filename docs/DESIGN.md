@@ -311,7 +311,7 @@ hand-written input with deliberate sub-width perturbations observes it.
 |---|---|---|---|---|
 | TOL-FZN-ALIAS | fzn.c:329, 572, 590, 704, 1162 | 1e-12 | R | unit-coefficient/zero-constant recognition for aliases & array-decls |
 | TOL-FZN-CONSTBOOL | fzn.c:2524, 2593 | 1e-12 | R | constant-relation fold accepting ≈0/≈1 as false/true |
-| TOL-FZN-INTCONST | fzn.c:119, 2416, 2448 | 1e-12 | D | near-integer constant requirements; miss ⇒ parse/predicate declines (never rounds data into a model) |
+| TOL-FZN-INTCONST | fzn.c:119, 2416, 2448 (+ 1e-9 at the declaration reader's parameter initialiser, fzn.c:1494, 1528) | 1e-12 | D | near-integer constant requirements -- including an `int` parameter's initialiser, which is rejected rather than rounded into a model; miss ⇒ parse/predicate declines (never rounds data into a model) |
 | TOL-FZN-BIGBOUND | fzn.c:657 (`FZ_BIG_BOUND`) | 1e9 | S | the ±sentinel box itself; may only ever be *hit-tested* (TOL-FZN-BIGHIT), never treated as a real bound by the verifier |
 | TOL-FZN-BIGHIT | fzn.c:658 (`FZ_BIG_HIT_TOL`), 896–899 | 1e-5 | D | big-M sentinel *hit* test ⇒ downgrade to UNKNOWN; may only ever downgrade |
 | TOL-FZN-DOMCHK | fzn.c (fz_domains_ok_assign) | 1e-9 | D | the declared-domain self-check on every printed answer; it can only turn a verdict into UNKNOWN, never invent or round a value |

@@ -2612,6 +2612,52 @@ first leg reports
     parameter array via array1d(1..3) gave [(1, 0), (2, 0), (3, 0)],
     want [(1, 7), (2, 8), (3, 9)]
 
+### 11.40 A parameter's value comes from its initialiser, or there is no model (2026-11-25)
+
+§11.39 removed the invented parameter from the array branch.  The scalar branch had the
+same shape, in three variations:
+
+    d->par = calloc(1, sizeof(double));
+    Lin l;
+    if (parse_lin(m, rhs, &l) == 0) { d->par[0] = l.constant; ... }   /* else: zero */
+
+* the initialiser does not parse: `int: p = [1, 2];`, `float: f = [1.0];` -- the zero
+  stays and the model is answered with `k = 0` / `y = 0`;
+* the initialiser parses but is not constant: `int: p = q;` where `q` is a *variable* --
+  `l.constant` is the constant part of a linear form, so `p` becomes 0 and the variable
+  is dropped without a word;
+* the declaration has no initialiser at all: `int: p;` -- `d->par` is never allocated and
+  every later read of `p` invented 0 (the allocation is why this one never crashed).
+
+An integer parameter whose initialiser was fractional was silently rounded the other
+way: `int: p = 3.7;` defined `p = 4`.  A parameter array could do the same through its
+cells (`array [1..2] of int: p = [1.5, 2.5];`).
+
+The reader now parses the initialiser and requires it to be a constant, finite value --
+integral when the declaration's kind is `int` -- and rejects the file otherwise.  A
+parameter declaration with no initialiser rejects too: the value is not in the file, so
+there is no model to answer, which is the same distinction §11.36 drew for junk after a
+declaration (unreadable) versus an empty domain (unsatisfiable) versus `var opt`
+(unknown).  Nothing is refused that FlatZinc can write: `int: p = 7 + 1;` (a folded
+expression), `int: p = q;` with `q` a *parameter*, `float: f = 2;` and negative literals
+all still read, and `var` declarations are untouched (a `var` array without an
+initialiser owns its extent, as before).
+
+Gates: `test_parameter_values_come_from_the_initialiser` in
+`tools/fzn_semantics_test.py` -- seven reject legs (no initialiser, an array
+initialiser, a float array on an `int` parameter, an initialiser naming a variable, a
+fractional `int` parameter, a fractional `int` array, a parameter array without an
+initialiser) each requiring exit 1, no verdict, no model block and the reason on stderr,
+plus six controls that must still read; and nine accept/reject rows in
+`tools/fz_leak_test.c` so the new reject paths are leak-checked under LSan.  The gate is
+discriminating: on `b8b89fe` its first leg reports
+
+    no initialiser: expected a read error, got rc=0
+    stdout:
+    k = 0;
+    ----------
+    ==========
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

@@ -428,6 +428,12 @@ away from zero. The text could also override the declaration, silently resizing
 `array [1..4] of int: p = [7,8,9];` to three elements. The initialiser is now parsed and
 authoritative: values and length come from it, a mismatch with a declared extent rejects
 the file, a non-constant element rejects it, and an empty table still reads (§11.39).
+The scalar branch had the same hole in three forms -- an initialiser that does not parse
+(`int: p = [1,2];`), one that names a variable (`int: p = q;` kept only the constant
+part), and a parameter declaration with no initialiser at all (the cell was never
+allocated and every read invented 0) -- plus silent rounding of a fractional value into
+an integer parameter. A parameter's value now has to be a constant the file actually
+gives, integral when the kind is `int`, or the file is rejected as unreadable (§11.40).
 
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
