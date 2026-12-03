@@ -178,28 +178,51 @@ def asserted_sweep():
     return bad, checks
 
 def past_cap_enumeration():
-    """Mixed parity past `SATC_XORCAP`, enumerated to the end (§11.32).
+    """Mixed folds past `SATC_XORCAP`, enumerated to the end (§11.32, §11.33).
 
-    `array_bool_xor(xs)` plus a free integer companion is a model only the rows
-    lane could answer before the `-a` completeness gate stopped refusing every
-    model that declares a `var bool`; the MIP all-solutions catalog then needed
-    4.5 s for k = 12 and truncated at k = 13 (50 432 of 57 344 models, then
-    `=====UNKNOWN=====`).  The CP engine now answers it, so the complete set --
-    every odd-parity `xs` against every companion value -- is what a run must
-    print, and a truncation or a partial set fails here.
+    Each of these is a fold plus a free integer companion, so the SAT lane cannot
+    take it.  Before the `-a` completeness gate stopped refusing every model that
+    declares a `var bool` (§11.32), and before the CP builder had an encoding for
+    the canonical AND/OR spellings and both halves of the family (§11.33), the MIP
+    all-solutions catalog answered these: 4.5 s for parity at k = 12, and a
+    truncation at the 200 000-node cap one operand later (50 432 of 57 344 parity
+    models, 83 617 of 114 688 AND/OR models).  The CP engine answers all of them
+    now, so the complete set -- every operand assignment against every companion
+    value -- is what a run must print; a truncation or a partial set fails here.
     """
+    cases = [
+        # asserted parity has no result variable; `None` marks it.  The rest carry
+        # the fold to apply to the operand tuple.
+        ("array_bool_xor", 12, None),
+        ("array_bool_xor", 13, None),
+        ("bool_and", 13, all),
+        ("array_bool_or", 13, any),
+        ("bool_or", 13, any),
+    ]
     bad = 0
     checks = 0
-    for k in (12, 13):
-        text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
-                "var 0..%d: c :: output_var;\n"
-                "constraint array_bool_xor(xs);\n"
-                "constraint int_le(c, %d);\nsolve satisfy;\n" % (k, k, k, k))
+    for pred, k, fold in cases:
+        if fold is None:
+            text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                    "var 0..%d: c :: output_var;\n"
+                    "constraint array_bool_xor(xs);\n"
+                    "constraint int_le(c, %d);\nsolve satisfy;\n" % (k, k, k, k))
+            want = set((xs, c) for xs in itertools.product([False, True], repeat=k)
+                       if sum(1 for v in xs if v) % 2 == 1 for c in range(k + 1))
+            keys = ("xs", "c")
+        else:
+            text = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                    "var bool: b :: output_var;\nvar 0..%d: c :: output_var;\n"
+                    "constraint %s(xs, b);\n"
+                    "constraint int_le(c, %d);\nsolve satisfy;\n"
+                    % (k, k, k, pred, k))
+            want = set((xs, fold(xs), c)
+                       for xs in itertools.product([False, True], repeat=k)
+                       for c in range(k + 1))
+            keys = ("xs", "b", "c")
         blocks, marker, stats, result = run(text)
-        want = set((xs, c) for xs in itertools.product([False, True], repeat=k)
-                   if sum(1 for v in xs if v) % 2 == 1 for c in range(k + 1))
-        got = set((blk["xs"], blk["c"]) for blk in blocks
-                  if "xs" in blk and "c" in blk)
+        got = set(tuple(blk[key] for key in keys) for blk in blocks
+                  if all(key in blk for key in keys))
         problems = []
         checks += 1
         if got != want:
@@ -209,8 +232,119 @@ def past_cap_enumeration():
             problems.append("marker=%s" % marker)
         if problems:
             bad += 1
-            print("%-9s mixed parity k=%-2d %s"
-                  % ("past-cap", k, "; ".join(problems)))
+            print("%-9s %s k=%-2d %s" % ("past-cap", pred, k, "; ".join(problems)))
+    return bad, checks
+
+
+def binary_spellings():
+    """`bool_and/or/xor(x, y, r)`: the three-argument form, on every lane.
+
+    The two-argument (array) spellings are covered by the randomised loop above,
+    which builds `op([elems], b)`.  The binary form is a different parser branch
+    in the CP builder (§11.33) and a different clause shape on the SAT lane, so it
+    gets its own sweep, with a repeated reference (x, x) and a constant operand in
+    the mix.
+    """
+    bad = 0
+    checks = 0
+    for op in ("bool_and", "bool_or", "bool_xor"):
+        for e1, e2 in (("xs[1]", "xs[2]"), ("xs[1]", "xs[1]"), ("true", "xs[2]"),
+                       ("false", "xs[1]")):
+            want = set()
+            fixed = {"true": True, "false": False}
+            for xs in itertools.product([False, True], repeat=2):
+                v1 = fixed.get(e1, None) if e1 in fixed else xs[0]
+                v2 = fixed.get(e2, None) if e2 in fixed else (xs[0] if e2 == "xs[1]" else xs[1])
+                b = {"bool_and": v1 and v2, "bool_or": v1 or v2,
+                     "bool_xor": v1 != v2}[op]
+                want.add((xs, b))
+            for kind, extra in (("sat", ""),
+                                ("cp", "var 0..2: c :: output_var;\nconstraint int_le(c, 2);\n"),
+                                ("mip", "var 0.0..1.0: t;\nconstraint t = 0.5;\n")):
+                text = ("array [1..2] of var bool: xs :: output_array([1..2]);\n"
+                        "var bool: b :: output_var;\n" + extra +
+                        "constraint %s(%s, %s, b);\nsolve satisfy;\n" % (op, e1, e2))
+                blocks, marker, stats, result = run(text)
+                got = set((blk["xs"], blk["b"]) for blk in blocks
+                          if "xs" in blk and "b" in blk)
+                problems = []
+                checks += 1
+                if got != want:
+                    problems.append("solution set differs: printed=%d want=%d"
+                                    % (len(got), len(want)))
+                if marker != "==========":
+                    problems.append("marker=%s" % marker)
+                if problems:
+                    bad += 1
+                    print("%-9s %s(%s, %s, b) %-4s %s"
+                          % ("binary", op, e1, e2, kind, "; ".join(problems)))
+    return bad, checks
+
+def optimization_legs():
+    """The same folds under an objective (`solve maximize/minimize`).
+
+    `-a` with an objective enumerates the *optimal* models, and the CP engine only
+    takes such a model when its objective is exactly integral and the model has
+    non-linear structure -- so the fold records added in 11.32/11.33 changed which
+    engine answers optimization models too, not just enumeration.  Brute force
+    gives the optimal set, and every lane's `-a` must print exactly that:
+    `solve maximize b` (the fold's own result), `solve maximize c` and
+    `solve minimize c` (a sum of the operands, so many optima), for the array and
+    binary spellings.
+    """
+    def fold_of(pred, xs):
+        if pred in ("bool_and", "array_bool_and"):
+            return all(xs)
+        if pred in ("bool_or", "array_bool_or"):
+            return any(xs)
+        if pred == "bool_xor":
+            return sum(1 for v in xs if v) % 2 == 1
+        return xs[0] or xs[1]          # bool_or(x, y, r)
+
+    bad = 0
+    checks = 0
+    for k in (3, 4):
+        for pred in ("bool_and", "bool_or", "bool_xor", "array_bool_or", "bool_or_bin"):
+            for obj in ("maximize b", "maximize c", "minimize c"):
+                con = ("bool_or(xs[1], xs[2], b)" if pred == "bool_or_bin"
+                       else "%s(xs, b)" % pred)
+                body = ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                        "var bool: b :: output_var;\nvar 0..%d: c :: output_var;\n"
+                        "constraint %s;\n"
+                        "constraint int_lin_eq([%s], [%s], c);\n"
+                        % (k, k, k + 1, con, ",".join(["1"] * k),
+                           ", ".join("xs[%d]" % (i + 1) for i in range(k))))
+                best, opt = None, set()
+                for xs in itertools.product([False, True], repeat=k):
+                    b, c = fold_of(pred, xs), sum(xs)
+                    v = b if obj == "maximize b" else c
+                    better = (best is None or (obj.startswith("maximize") and v > best)
+                              or (obj.startswith("minimize") and v < best))
+                    if better:
+                        best, opt = v, {(xs, b, c)}
+                    elif v == best:
+                        opt.add((xs, b, c))
+                for extra in ("var 0..%d: d :: output_var;\nconstraint int_le(d, %d);\n"
+                              % (k, k),
+                              "var 0.0..1.0: t;\nconstraint t = 0.5;\n"):
+                    text = body + extra + "solve %s;\n" % obj
+                    blocks, marker, stats, result = run(text)
+                    got = set()
+                    for blk in blocks:
+                        if not all(key in blk for key in ("xs", "b", "c")):
+                            continue
+                        got.add((blk["xs"], blk["b"], blk["c"]))
+                    problems = []
+                    checks += 1
+                    if got != opt:
+                        problems.append("optimal set differs: printed=%d want=%d"
+                                        % (len(got), len(opt)))
+                    if marker != "==========":
+                        problems.append("marker=%s" % marker)
+                    if problems:
+                        bad += 1
+                        print("%-9s %s k=%-2d %-12s %s"
+                              % ("opt", pred, k, obj, "; ".join(problems)))
     return bad, checks
 
 
@@ -289,9 +423,16 @@ def main():
     mixed_bad, mixed_checks = past_cap_enumeration()
     checks += mixed_checks
     failures += mixed_bad
-    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x3 lanes + %d asserted-"
-          "parity checks, seed=%d)"
-          % (checks - failures, failures, n_models, sweep_checks, seed))
+    bin_bad, bin_checks = binary_spellings()
+    checks += bin_checks
+    failures += bin_bad
+    opt_bad, opt_checks = optimization_legs()
+    checks += opt_checks
+    failures += opt_bad
+    print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x3 lanes + %d sweep "
+          "checks, seed=%d)"
+          % (checks - failures, failures, n_models,
+             checks - n_models * 3, seed))
     return 0 if failures == 0 else 1
 
 

@@ -331,21 +331,25 @@ models can still need many B&B nodes (a weak relaxation, not a wrong answer),
 and real-time CSPs are still better served by a propagation-based engine in the
 consuming project.
 
-### Fixed in Phase 3: a parity next to an integer variable
+### Fixed in Phase 3: Boolean folds in a mixed model
 The Boolean SAT lane only takes models whose decision variables are all Boolean,
-so `bool_xor(xs, r)` in a model that also mentions an integer variable falls to
-the CP lane.  That used to enumerate at `2^k` nodes and decline past 13 operands;
-taking it apart found the CP `-a` completeness gate refusing every model that
-declares a `var bool` (bools are bounded implicitly, and the engine materialises
-their 0..1 domain anyway) plus a missing CP parity encoding.  Both are fixed:
-mixed parity now enumerates k = 14 (122 880 models) in 1.29 s and k = 13
-completely where it used to truncate at 50 432 of 57 344, and a mixed
-`array_bool_and` fold at k = 12 went from 7.11 s to 0.23 s
-(docs/MINIZINC_ANALYSIS.md §11.32, `tools/fzn_fold_lane_verify.py`).
+so a fold (`bool_and/or/xor`) in a model that also mentions an integer variable
+falls to the CP lane.  That used to cost the MIP all-solutions catalog -- and for
+parity it declined outright past 13 operands.  Taking it apart found the CP `-a`
+completeness gate refusing every model that declares a `var bool` (bools are
+bounded implicitly and the engine materialises their 0..1 domain anyway), a
+missing parity encoding, and an encoder that only knew the deprecated
+`array_bool_and` spelling (§11.32, §11.33).  All three are fixed: every spelling
+of AND/OR/XOR now enumerates in the CP engine at one branch per model, e.g. mixed
+`bool_or` at k = 12 went from 7.81 s to 0.23 s, mixed `array_bool_or`/`bool_and`
+at k = 13 from truncation at 83 617 of 114 688 models to complete, and mixed
+parity at k = 14 (122 880 models) in 1.29 s.  The same records also put
+optimization models with a fold onto the CP branch-and-bound; that engine's
+optimal sets are pinned against brute force by the same gate.
 
 The remaining limit is the 200 000-node cap against the number of models: with a
-free companion at k = 16 the run prints 161 898 blocks and stops with an honest
-`=====UNKNOWN=====` (§11.30).  Raising it is a budget decision, not a fix.
+free companion at k = 16 the parity run prints 161 898 blocks and stops with an
+honest `=====UNKNOWN=====` (§11.30).  Raising it is a budget decision, not a fix.
 
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.

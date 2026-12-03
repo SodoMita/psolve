@@ -2070,7 +2070,8 @@ every encoding *and* the boundary (2^(k-1) models on every leg, and
 past-cap legs, and what changed there in 11.32, are described in 11.32.
 
 380 checks (120 models x 3 lanes + the 18 asserted-parity checks described in
-11.32) in 1.2 s, `OK=380 WRONG=0`. Discriminating: on
+11.32) in 1.2 s, `OK=380 WRONG=0`; 11.33 grows the tool to 419 by adding the
+AND/OR enumeration legs and the binary spellings. Discriminating: on
 `de1a2e7` -- the tree just before the 11.25 fix, which does have the canonical
 encoder -- it reports 9 wrong out of the first 11 models, e.g.
 `bool_and([x1, x1, x1, x1])` printing six models where four exist (the extra two
@@ -2151,7 +2152,8 @@ Pinned by `tools/fzn_fold_lane_verify.py`:
   the last leg, a regression that let the CP row answer everything would silently
   stop covering the rows encoding -- the failure mode 11.31 exists for.
 
-380 checks in 1.2 s, `OK=380 WRONG=0`.
+380 checks in 1.2 s, `OK=380 WRONG=0` at the time; 11.33 adds the AND/OR legs
+and the binary spellings on top of these (419 in all).
 
 The same distinction had to be carried into `tools/fzn_unknown_pins.py`.  Its
 `parity_mixed_14_nodecap` case pinned "UNKNOWN and no blocks" for a model the CP
@@ -2161,6 +2163,73 @@ accepts blocks next to UNKNOWN exactly when the run was an `-a` enumeration *and
 stderr names the limit (the 11.30 rule), and still rejects them for a single-solve
 UNKNOWN or a model that could not be encoded.  73/0 on both builds: the relaxation
 does not license anything the old build was doing wrong.
+
+### 11.33 The rest of the fold family, in every spelling
+
+11.32 opened the CP engine's `-a` gate to models that declare a `var bool` and
+gave parity an encoding.  That left an asymmetry visible in one measurement: at
+k = 12 with an integer companion, `-s -a` took 0.33 s for `array_bool_and(xs, b)`
+and 0.24 s for `bool_xor(xs, b)` -- and 7.8 to 10 s for everything else in the
+same family, at 114 687 nodes instead of 61 439:
+
+| spelling | before | after |
+|---|---|---|
+| `array_bool_and(xs, b)` | 0.33 s, 61 439 nodes | unchanged |
+| `bool_and(xs, b)` (canonical) | 9.98 s, 114 687 nodes | 0.27 s, 61 439 |
+| `array_bool_or(xs, b)` | 8.72 s, 114 687 nodes | 0.29 s, 61 439 |
+| `bool_or(xs, b)` (canonical) | 7.81 s, 114 687 nodes | 0.23 s, 61 439 |
+| `bool_and(xs[1], xs[2], b)` (binary) | 8.90 s, 114 687 nodes | 0.22 s, 61 439 |
+| `bool_or(xs[1], xs[2], b)` (binary) | 8.26 s, 114 687 nodes | 0.24 s, 61 439 |
+
+The 114 687-node figure is the MIP all-solutions catalog; 61 439 is one branch per
+enumerated model.  The CP builder had an encoder for exactly one of the six
+spellings -- `array_bool_and`, the deprecated alias -- so the canonical name of
+the same constraint, both spellings of OR, and every binary form fell through to
+the row encoder.  One branch now covers the family:
+
+* `bool_and` / `array_bool_and` produce a `CPK_AND` record (`cp_prop_and`, 11.23);
+* `bool_or` / `array_bool_or` produce a new `CPK_OR` record with `cp_prop_or`, the
+  dual of `cp_prop_and`: a fixed-1 operand forces the result to 1, a result fixed
+  to 0 forces every operand to 0, and a result fixed to 1 with all other operands
+  fixed to 0 forces the last one.  Terms with an affine offset are never forced,
+  and `cp_verify` checks the kind (11.20: a kind missing from the verify switch is
+  silently satisfied);
+* the binary form (`bool_and(x, y, r)`, `bool_or(x, y, r)`) is the same record
+  with two operands.
+
+An empty operand list is still declined (`narr < 1`), so `array_bool_and([])` and
+`bool_or([])` keep the rows lane, which already answers them; and a non-Boolean or
+non-enumerable operand still fails `cp_term_from_lin` and falls back, never
+approximates.
+
+Model sets are unchanged -- the probe compares every one of these spellings against
+the previous build on the same models (SAT counts, UNSAT verdicts, repeated
+references, constant operands, `true`/`false` literals, mixed and/or combos) and
+the gate below compares against brute force.
+
+Pinned by `tools/fzn_fold_lane_verify.py`, which is now 419 checks:
+
+* `past_cap_enumeration()` adds `bool_and`, `array_bool_or` and `bool_or` at
+  k = 13 next to the parity sizes: 114 688 models each, exact set and a completion
+  marker.  Discriminating: on `4099638` (the tree before this section) the three
+  report `solution set differs: printed=83617 want=114688; marker=====UNKNOWN=====`
+  -- the MIP catalog stopping at the 200 000-node cap;
+* `binary_spellings()` sweeps `bool_and/or/xor(x, y, r)` on all three lanes
+  against brute force, including `(x, x)` and constant operands, because the
+  binary form is a different parser branch in the CP builder and a different
+  clause shape in the SAT lane;
+* the 120-model randomised loop keeps covering the two-argument array spellings
+  on all three lanes; its CP leg now exercises `cp_prop_or` instead of the rows;
+* `optimization_legs()` adds the objective forms described below.
+
+Two further legs cover the same folds under an objective, because a non-linear
+record also flips *optimization* onto the CP engine's branch-and-bound: `solve
+maximize b`, `solve maximize c` and `solve minimize c` at k = 3, 4 for the array
+and binary spellings, on a CP lane and a continuous lane, with the optimal set
+from brute force.  A fold record that mis-stated the optimum, or an `-a` optimum
+enumeration that printed a non-optimal model, fails there.
+
+479 checks in 13 s, `OK=479 WRONG=0`.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

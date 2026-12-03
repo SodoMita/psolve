@@ -262,6 +262,7 @@ typedef struct {
                           (n=nb*k box-major), nset=nb (k = n/nb), rhs=1 for the
                           nonstrict form (a box with a zero size may touch) */
 #define CPK_PARITY 37  /* terms[0] <-> XOR(terms[1..n)) of bools */
+#define CPK_OR 38      /* terms[0] <-> OR(terms[1..n)) of bools */
 /* the functional-graph constraint family sharing one FZOrbit digest */
 static int fg_kind(int k){ return k==CPK_ORBIT||k==CPK_ORBITTR||k==CPK_ORBITCL||k==CPK_ONCYCLE||k==CPK_ORBITCAP; }
 
@@ -2065,6 +2066,48 @@ static int cp_prop_and(CP*cp,CPCR*c){
     return 0;
 }
 
+/* terms[0] <-> OR(terms[1..n)) over bools -- the dual of cp_prop_and:
+   a fixed-1 operand forces the result to 1, a result fixed to 0 forces every
+   operand to 0, and a result fixed to 1 with all other operands fixed to 0
+   forces the last one.  Terms carrying an affine offset are never forced. */
+static int cp_prop_or(CP*cp,CPCR*c){
+    int n=c->n-1;
+    if(!c->terms[0].isc&&c->terms[0].off==0&&cp_intersect(cp,c->terms[0].v,0,1)) return 1;
+    int64_t ov=0;
+    int outF=cp_term_value(cp,&c->terms[0],&ov);
+    if(outF&&ov==0){
+        for(int i=1;i<=n;i++){
+            if(c->terms[i].isc){ if(c->terms[i].c!=0) return 1; }
+            else if(c->terms[i].off==0&&cp_intersect(cp,c->terms[i].v,0,0)) return 1;
+        }
+        return 0;
+    }
+    int unknown=-1, nunknown=0;
+    for(int i=1;i<=n;i++){
+        int64_t bv=0; int bF=cp_term_value(cp,&c->terms[i],&bv);
+        if(!bF&&!c->terms[i].isc&&c->terms[i].off==0){
+            if(cp_intersect(cp,c->terms[i].v,0,1)) return 1;
+            bF=cp_term_value(cp,&c->terms[i],&bv);
+        }
+        if(bF){
+            if(bv!=0){                       /* some operand is 1 -> result is 1 */
+                if(c->terms[0].isc) return ov==1?0:1;
+                if(c->terms[0].off!=0) return 0;
+                return cp_intersect(cp,c->terms[0].v,1,1);
+            }
+        } else { unknown=i; nunknown++; }
+    }
+    if(nunknown==0){ /* every operand is 0 */
+        if(c->terms[0].isc) return ov==0?0:1;
+        if(c->terms[0].off!=0) return 0;
+        return cp_intersect(cp,c->terms[0].v,0,0);
+    }
+    if(nunknown==1&&outF&&ov==1&&!c->terms[0].isc&&c->terms[0].off==0&&
+       !c->terms[unknown].isc&&c->terms[unknown].off==0)
+        return cp_intersect(cp,c->terms[unknown].v,1,1);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Parsing FlatZinc constraints into CPCR records                      */
 /* ------------------------------------------------------------------ */
@@ -3737,18 +3780,35 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             if(!ok){ psolve_free(rec.terms); break; }
             motivating=1;
         }
-        /* ---------- array_bool_and: out <-> AND of bool array ---------- */
-        else if(cp_pred_is(p,"array_bool_and")){
-            if(c->nargs<2){ok=0;break;}
-            Lin*arr;int narr; if(parse_array(m,c->args[0],&arr,&narr)!=0){ok=0;break;}
-            if(narr<1){free_lins(arr,narr);ok=0;break;}
-            Lin ol; if(parse_lin(m,c->args[1],&ol)!=0){free_lins(arr,narr);ok=0;break;}
-            rec.kind=CPK_AND; rec.n=narr+1;
+        /* ---------- the AND/OR fold, in every spelling ----------
+           `array_bool_and(xs, r)` and `array_bool_or(xs, r)` are the deprecated
+           aliases of `bool_and(xs, r)` / `bool_or(xs, r)`; each also has a
+           binary form `bool_and(x, y, r)`.  Only `array_bool_and` used to be
+           encoded here, so the canonical spelling of the same constraint -- and
+           both spellings of OR -- fell through to the row encoder, and a mixed
+           model with one enumerated through the MIP all-solutions catalog
+           (docs/MINIZINC_ANALYSIS.md 11.33). */
+        else if(cp_pred_is(p,"bool_and")||cp_pred_is(p,"array_bool_and")||
+                cp_pred_is(p,"bool_or")||cp_pred_is(p,"array_bool_or")){
+            int is_or=cp_pred_is(p,"bool_or")||cp_pred_is(p,"array_bool_or");
+            Lin *arr=NULL; int narr=0, bad=0; Lin ol; memset(&ol,0,sizeof ol);
+            if(c->nargs==3){          /* binary: bool_and(x, y, r) */
+                arr=(Lin*)psolve_calloc(2,sizeof(Lin)); narr=2;
+                if(parse_lin(m,c->args[0],&arr[0])!=0||
+                   parse_lin(m,c->args[1],&arr[1])!=0||
+                   parse_lin(m,c->args[2],&ol)!=0){ bad=1; lin_free(&ol); }
+                if(bad){ free_lins(arr,narr); ok=0; break; }
+            } else if(c->nargs==2){   /* array form: bool_and(xs, r) */
+                if(parse_array(m,c->args[0],&arr,&narr)!=0){ok=0;break;}
+                if(narr<1){free_lins(arr,narr);ok=0;break;}
+                if(parse_lin(m,c->args[1],&ol)!=0){free_lins(arr,narr);ok=0;break;}
+            } else { ok=0; break; }
+            rec.kind=is_or?CPK_OR:CPK_AND; rec.n=narr+1;
             rec.terms=(CPT*)psolve_calloc((size_t)(narr+1),sizeof(CPT));
-            int bad=0;
             if(cp_term_from_lin(&ol,&rec.terms[0])!=0) bad=1;
             for(int i=0;i<narr&&!bad;i++) if(cp_term_from_lin(&arr[i],&rec.terms[i+1])!=0) bad=1;
-            lin_free(&ol); free_lins(arr,narr);
+            lin_free(&ol);
+            free_lins(arr,narr);
             if(bad){ psolve_free(rec.terms); ok=0; break; }
             for(int i=0;i<=narr;i++) if(!rec.terms[i].isc) referenced[rec.terms[i].v]=1;
             motivating=1;
@@ -3944,6 +4004,7 @@ static int cp_propagate(CP*cp,CPCR*cr,int nc){
                 case CPK_ONCYCLE: r=cp_prop_oncycle(cp,&cr[i]); break;
                 case CPK_AND: r=cp_prop_and(cp,&cr[i]); break;
                 case CPK_PARITY: r=cp_prop_parity(cp,&cr[i]); break;
+                case CPK_OR: r=cp_prop_or(cp,&cr[i]); break;
                 case CPK_CIRCUIT: r=cp_prop_circuit(cp,&cr[i]); break;
             }
             if(r==1) return 1;
@@ -4160,6 +4221,11 @@ static int cp_verify(const CP*cp,CPCR*cr,int nc,const double*outx){
             int64_t ov=cp_term_out(&r->terms[0],outx), par=0;
             for(int i=1;i<r->n;i++) par^=(cp_term_out(&r->terms[i],outx)!=0);
             if((ov!=0)!=par) return 0;
+        }
+        else if(r->kind==CPK_OR){
+            int64_t ov=cp_term_out(&r->terms[0],outx), orv=0;
+            for(int i=1;i<r->n;i++) orv|=(cp_term_out(&r->terms[i],outx)!=0);
+            if((ov!=0)!=orv) return 0;
         }
     }
     return 1;
