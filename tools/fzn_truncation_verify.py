@@ -104,12 +104,28 @@ def pigeonhole(pigeons, holes):
 # ---------------------------------------------------------------- cases
 # The SAT lane's `-a` budget: five models, then the conflict budget stops it.
 case("sat_all_nodecap", parity(20), ("-a", "-n", "5"), 5)
-# ... and the deadline, which fires after an unpredictable number of models.
-case("sat_all_timecap", parity(20), ("-a", "-t", "30"), (1, 10 ** 6))
+# ... and the deadline, which fires after an unpredictable number of models
+# (the limit is generous enough that a slow machine still prints some).
+case("sat_all_timecap", parity(20), ("-a", "-t", "200"), (1, 10 ** 6))
 # The CP lane's `-a` budget, stopped *after* it printed models: the same missing
 # marker, so the pin is the same (8-queens has 92 models; -n 500 gets part way).
 case("cp_all_nodecap", queens(8), ("-a", "-n", "500"), (1, 91))
 case("cp_all_mixed_parity", parity_mixed(7), ("-a", "-n", "200"), 0)
+def card_objective(n=10, total=5):
+    """Many optima under an objective: `sum(x) = 5` maximising `x[1]` puts every
+    assignment with `x[1] = 1` on the optimal set (C(n-1, total-1) of them), so a
+    node cap stops the *second* phase -- the optimum is proven, the enumeration
+    is not.  That stream must also end with a verdict line, or a driver treats a
+    partial set of optima as all of them."""
+    lines = ["array [1..%d] of var 0..1: x :: output_array([1..%d]);" % (n, n)]
+    lines.append("constraint int_lin_eq([%s], [%s], %d);"
+                 % (", ".join(["1"] * n),
+                    ", ".join("x[%d]" % (i + 1) for i in range(n)), total))
+    lines.append("solve maximize x[1];")
+    return "\n".join(lines) + "\n"
+
+
+case("opt_all_partial", card_objective(), ("-a", "-n", "500"), (1, 125))
 # Single-solve truncation on both lanes: no model, UNKNOWN, and the limit named.
 case("sat_single_nodecap", pigeonhole(6, 5), ("-n", "5"), 0)
 case("cp_single_nodecap", queens(20), ("-n", "10"), 0)

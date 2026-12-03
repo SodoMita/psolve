@@ -2019,15 +2019,21 @@ verdict`, exactly like the CP and MIP lanes.  The separate decline path -- a
 CDCL model that does not re-check against its own clause set -- prints its own
 sentence instead of borrowing the generic line.
 
-Gate: `tools/fzn_truncation_verify.py` (6 cases in `test.sh`) runs both lanes
+The same rule matters most under an objective, where a partial stream is a
+partial set of *optima*: `sum(x) = 5` maximising `x[1]` has 126 optima, and
+`-a -n 500` prints 39 of them -- with `=====UNKNOWN=====` and no `==========`,
+where before the fix the stream simply stopped.
+
+Gate: `tools/fzn_truncation_verify.py` (7 cases in `test.sh`) runs both lanes
 into both limits and checks four things per run: the model count, the
 `=====UNKNOWN=====` line, the absence of `==========`, and that stderr names a
 limit and never the "no lane" fallback.  The `-a` cases are the SAT lane with
-`-n 5` (5 blocks) and `-t 30` (an unpredictable count, so a range), the CP lane
-with `-a -n 500` on 8-queens (24 of 92), and single-solve truncation on both
-lanes (PHP(6,5) under `-n 5`, 20-queens under `-n 10`).  Three of the six fail
-on `7490aa7`: the two SAT `-a` cases (no verdict line *and* the generic
-diagnosis) and the CP partial stream (no verdict line).
+`-n 5` (exactly 5 blocks) and `-t 200` (an unpredictable count, so a range), the
+CP lane with `-a -n 500` on 8-queens (24 of 92 models) and the objective case
+above (39 of 126 optima), and single-solve truncation on both lanes (PHP(6,5)
+under `-n 5`, 20-queens under `-n 10`).  Four of the seven fail on `b58ebfd`:
+the SAT `-a` cases (no verdict line *and* the generic diagnosis) and both
+partial streams (no verdict line).
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

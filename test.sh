@@ -599,8 +599,9 @@ python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit
 # partial stream ended on a `----------` with no verdict at all, and the SAT
 # lane's own `-a` budget reported status 2 -- which the CLI turns into the false
 # "no lane could certify a verdict (an unsupported form ...)" line.  Both lanes
-# are driven into both limits here; every run must name the limit, print the
-# verdict line, and never close an incomplete enumeration with ==========.
+# are driven into both limits here, including a truncated enumeration *of optima*
+# (39 of 126); every run must name the limit, print the verdict line, and never
+# close an incomplete enumeration with ==========.
 python3 tools/fzn_truncation_verify.py || { echo "fzn_truncation_verify: FAIL"; exit 1; }
 
 # orbit_len global (procstates 16-bit automaton, docs/PROCSTATES.md):
