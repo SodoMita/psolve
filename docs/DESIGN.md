@@ -311,19 +311,25 @@ hand-written input with deliberate sub-width perturbations observes it.
 |---|---|---|---|---|
 | TOL-FZN-ALIAS | fzn.c:329, 572, 590, 704, 1162 | 1e-12 | R | unit-coefficient/zero-constant recognition for aliases & array-decls |
 | TOL-FZN-CONSTBOOL | fzn.c:2524, 2593 | 1e-12 | R | constant-relation fold accepting ≈0/≈1 as false/true |
-| TOL-FZN-INTCONST | fzn.c:119, 2416, 2448 | 1e-12 | D | near-integer constant requirements; miss ⇒ parse/predicate declines (never rounds data into a model) |
+| TOL-FZN-INTCONST | fzn.c:119, 2416, 2448 (+ 1e-9 at the declaration reader's parameter initialiser, fzn.c:1494, 1528) | 1e-12 | D | near-integer constant requirements -- including an `int` parameter's initialiser, which is rejected rather than rounded into a model; miss ⇒ parse/predicate declines (never rounds data into a model) |
 | TOL-FZN-BIGBOUND | fzn.c:657 (`FZ_BIG_BOUND`) | 1e9 | S | the ±sentinel box itself; may only ever be *hit-tested* (TOL-FZN-BIGHIT), never treated as a real bound by the verifier |
 | TOL-FZN-BIGHIT | fzn.c:658 (`FZ_BIG_HIT_TOL`), 896–899 | 1e-5 | D | big-M sentinel *hit* test ⇒ downgrade to UNKNOWN; may only ever downgrade |
+| TOL-FZN-DOMCHK | fzn.c (fz_domains_ok_assign) | 1e-9 | D | the declared-domain self-check on every printed answer; it can only turn a verdict into UNKNOWN, never invent or round a value |
 | TOL-FZN-OBJZERO | fzn.c:896 | 1e-14 | R | objective coefficient ≈0 skip in the sentinel scan |
 | TOL-FZN-LATTICE | fzn.c:748 | 1e-9 | D | fractional part ≈0/≈1 snapped to the lattice; non-uniform lattice ⇒ honest decline (comment at fzn.c:740-744 records the int_le_reif(0.6) regression) |
 | TOL-FZN-LATTICECAP | fzn.c:746, 752 | 1e15 | D | wild-magnitude coefficients ⇒ decline (no exact unit step exists) |
 | TOL-FZN-BOOLBOX | fzn.c:778, 829 | 1e-9 | R | [0,1]-box recognition widened by tol for float-boxed bools |
+| TOL-SAT-ACTRESCALE | sat.c:176, 177, 182, 183, 188, 196 | 1e100 / 1e20 / 1e-100 | S | VSIDS activity rescale thresholds: floating-point magnitudes only, never compared against model data. Rescaling multiplies every activity and the increment by 1e-100, which leaves the ordering (and therefore every decision) unchanged; it exists purely so a long run cannot overflow to inf. |
+| TOL-FZN-SETININT | fz_set.inc:554 | 1e-9 | D | constant `x` in `set_in_reif` must be near-integer to be a member of an integer set; a fractional `x` is simply not in the set (b folds to 0), never rounded into membership |
+| TOL-FZN-SATCL | fzn.c:6187, 6194 | 1e-12 | D | `bool_clause` literals must be a bare variable (unit coefficient, zero constant) to enter the CDCL lane; anything else declines to the CP/MIP lanes instead of being approximated as a literal |
+| TOL-FZN-SPAN | fz_set.inc:573 | 1e-9 | D | `set_in_reif` widens the value-selector range from the set's span to x's own bounds (membership outside the set's universe is the constant 0, so the reification stays an equivalence); a near-integer bound snaps to that integer, and a span wider than `FZ_SET_MAX_SPAN` declines instead of being truncated |
 | TOL-FZN-TBLCOEF | fzn.c:1225 | 1e-9 | R | integer-coefficient match for table rows; miss ⇒ predicate unsupported |
 | TOL-FZN-FIXED | fzn.c:1941 | 1e-9 | R | lo≈hi fixed-var fold in `int_pow`; the folded value is exactly re-verified (rint checks on base and pow result) |
 | TOL-FZN-DIVGUARD | fzn.c:1986 | 1e-15 | D | divisor |const| < tol ⇒ decline (near-0 division normalizes nothing honestly) |
 | TOL-FZN-CUMUL | fzn.c:2791, 2810 | 1e-9 | D | `cumulative` duration/resource args must be near-integer; else decline |
 | TOL-FZN-BOUNDINIT | fzn.c:2215, 2752, 2796, 3358, 3419 | ±1e18 | S | min/max accumulator initializers across the bounds-scan paths (send(bounds|disjunctive|cumulative); sentinels, never compared against data for equality — a model constant wider than 1e18 ends in the honest-decline lattice guards, not here) |
-| TOL-FZN-POWCAP | fzn.c:1866, 1870, 1933, 1944, 1963, 2101, 2690 | 0x1p53 | D | exact-integer mantissa-width cap on folded values (pow / related exact folds); past it ⇒ decline to UNKNOWN, never round |
+| TOL-FZN-POWCAP | fzn.c:1571, 1583, 1725, 1839, 1866, 1870, 1933, 1944, 1963, 1995, 2031, 2101, 2690, 3293 | 0x1p53 | D | exact-integer mantissa-width cap on folded values (pow / related exact folds incl. the Phase-11.2 wave-2 selector caps); past it ⇒ decline to UNKNOWN, never round |
+| TOL-FZN-LONGCAST | fzn.c, table tuple / `regular` initial-state constants | 4e18 | D | magnitude cap before a `double → long` cast of a FlatZinc integer constant (table rows, automaton states); a wider constant ⇒ the predicate declines to UNKNOWN rather than casting an out-of-range value. Never rounds, never widens a domain |
 | TOL-FZN-FARKAS | fzn.c:3990 | 1e-6 | V | boxcert margin arg for fznsolve's Farkas re-verify (see TOL-LP-FARKAS) |
 | TOL-FZN-SHAKY | fzn.c:3996 | 5e-7 = ½·1e-6 | V | fznsolve's own exposure frontier on an uncertified UNSAT ⇒ honest downgrade (same family as TOL-LP-SHAKY) |
 | TOL-FZN-MIPGAP | fzn.c:3951 | 1e-4 | V | default `mip_gap` for the fznsolve MIP route (see TOL-MIP-GAP) |
@@ -332,7 +338,7 @@ hand-written input with deliberate sub-width perturbations observes it.
 
 | ID | site | value | class | direction |
 |---|---|---|---|---|
-| TOL-CP-UNIT | fz_cp.inc:222, 223 | 1e-9 | R | unit-term recognition (±1 coef, 0 const) in `cp_term_from_lin`; a miss makes the *constraint* decline to the honest path — a widened accept only fires on flattener-exact data |
+| TOL-CP-UNIT | fz_cp.inc:222, 223; `cp_term_from_lin_affine` (`fz_cp.inc`, the `1*x+k` accept) | 1e-9 | R | unit-term recognition (±1 coef, 0 const) in `cp_term_from_lin`; a miss makes the *constraint* decline to the honest path — a widened accept only fires on flattener-exact data |
 
 The CP engine is otherwise integer-exact: domain stores are `int64` sets
 and the propagators (incl. the functional-graph family) compare exactly.
@@ -360,7 +366,7 @@ oversight.
 
 | ID | site | value | class | why it is not a tolerance |
 |---|---|---|---|---|
-| TOL-SYS-NSEC | main.c:109 | 1e9 | — | nanosecond→second unit conversion for wall-clock reporting; steers no verdict, bound, or branch |
+| TOL-SYS-NSEC | main.c:109; `cp_shop_rec` (`fz_cp.inc`, wall-clock deadline check) | 1e9 | — | nanosecond→second unit conversion for wall-clock reporting; steers no verdict, bound, or branch |
 
 ### 8.9 Unified evidence objects (verdict certificates) — `src/cert.c`, `src/cert.h`, wiring in `src/main.c`
 

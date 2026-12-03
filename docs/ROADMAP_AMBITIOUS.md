@@ -769,6 +769,10 @@ the way the community measures.
   use); a routing-*table doc* in docs lists every predicate → disposition.
 
 ### 11.2 Predicate surface audit vs MiniZinc 2.9.x stdlib
+- **Exactness rule (2026-11-25):** an integer literal the reader cannot hold
+  exactly (beyond 2^53) makes the whole model UNKNOWN rather than answered
+  with a rounded bound — the rounding happens at *read* time, so no lane can
+  recover it afterwards (MINIZINC_ANALYSIS §11.4).
 - Mechanical diff of stdlib predicate inventory vs handled set; close the
   cheap gaps first (string/of-predicate-only variants, `among` families on
   bool, `arg_sort`, `sliding_sum` variants, set-domain elements where
@@ -777,6 +781,18 @@ the way the community measures.
   reason" regenerated from code, not by hand.
 
 ### 11.3 Search annotations & `-f`
+- **Today (2026-11-25):** the solve item's annotation is parsed and its
+  objective is read (`solve :: int_search(...) minimize e;` used to drop the
+  objective entirely and answer a maximization model with an arbitrary witness
+  — fixed, MINIZINC_ANALYSIS §11.7), and the part that maps onto the CP search
+  **is applied**: `first_fail`/`input_order` and `indomain_min`/`indomain_max`
+  for the variables the annotation names, in its order.  What remains to do is
+  everything else — `dom_w_deg`/`occurrence`/`split`, restarts, and applying a
+  hint inside the specialised routes (Régin `all_different`, the scheduling
+  construction) and the non-CP lanes, which currently report the hint as not
+  applied.  `seq_search` needs no work of its own: its first element *is* the
+  order for a complete search, and that element is honored.  `-f` remains an
+  accepted no-op.
 - Honor `int_search`/`bool_search`/`seq_search` variable orders and
   indomain strategies (map to CP/MIP branching hints); give `-f` (free
   search) a real, documented policy instead of today's accepted-no-op.
@@ -790,6 +806,11 @@ the way the community measures.
   ≥5× vs cold; verdicts identical to cold solves.
 
 ### 11.5 Output & statistics parity
+- **`-a` under an objective (2026-11-25):** now enumerates every optimal
+  solution -- phase 1 proves z\*, phase 2 re-solves with the objective pinned as
+  a row and enumerates, with auxiliary columns deduped on the output projection.
+  A continuous output (infinitely many optima) declines with a reason, and a
+  constant objective is a plain enumeration (MINIZINC_ANALYSIS §11.10).
 - `-a`/`-i`/`-p` parity with driver expectations, deterministic solution
   order, full `%%%mzn-stat` set MiniZinc Challenge tooling expects
   (propagations, conflicts, restarts when those exist).

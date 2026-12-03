@@ -331,6 +331,110 @@ models can still need many B&B nodes (a weak relaxation, not a wrong answer),
 and real-time CSPs are still better served by a propagation-based engine in the
 consuming project.
 
+### Fixed in Phase 3: Boolean folds in a mixed model
+The Boolean SAT lane only takes models whose decision variables are all Boolean,
+so a fold (`bool_and/or/xor`) in a model that also mentions an integer variable
+falls to the CP lane.  That used to cost the MIP all-solutions catalog -- and for
+parity it declined outright past 13 operands.  Taking it apart found the CP `-a`
+completeness gate refusing every model that declares a `var bool` (bools are
+bounded implicitly and the engine materialises their 0..1 domain anyway), a
+missing parity encoding, and an encoder that only knew the deprecated
+`array_bool_and` spelling (§11.32, §11.33).  All three are fixed: every spelling
+of AND/OR/XOR now enumerates in the CP engine at one branch per model, e.g. mixed
+`bool_or` at k = 12 went from 7.81 s to 0.23 s, mixed `array_bool_or`/`bool_and`
+at k = 13 from truncation at 83 617 of 114 688 models to complete, and mixed
+parity at k = 14 (122 880 models) in 1.29 s.  The same records also put
+optimization models with a fold onto the CP branch-and-bound; that engine's
+optimal sets are pinned against brute force by the same gate.
+
+The remaining limit is the 200 000-node cap against the number of models: with a
+free companion at k = 16 the parity run prints 161 898 blocks and stops with an
+honest `=====UNKNOWN=====` (§11.30).  Raising it is a budget decision, not a fix.
+
+### Fixed in Phase 3: the rest of the Boolean row vocabulary
+The same diagnosis applied to the relations that are not folds: `bool_not`,
+`bool2int`, `bool_clause_reif` and the six scalar Boolean relations were encoded by
+the CP builder but not marked `motivating`, so a mixed model whose only structure
+was one of those rows took the MIP catalog (7-42 s at k = 12, and truncation at
+k = 13).  They are marked now -- mixed `bool_not` 7.81 s -> 0.22 s, `bool2int`
+4.45 s -> 0.05 s, `bool_le(x, y)` 41.74 s -> 0.38 s, and a reified clause went from
+no CP encoding at all to 0.22 s -- while the integer spellings deliberately stay
+on the LP/MIP lane, where they belong (`int_le(x, y)` unchanged at 42 s, §11.34).
+
+Writing the differential probe for that change turned up a reader bug of the
+`UNKNOWN`-vs-wrong-answer kind: `bool_le(x, y, r)`, three arguments to a
+two-argument predicate, was read as the reified relation by the SAT lane and as the
+plain assertion by the CP and row lanes, which dropped `r` and printed extra models
+under a `==========` marker.  A three-argument relation is now normalised to its
+`_reif` name in the reader and every lane checks the arity exactly; a malformed
+arity (1, 4, or two arguments to `_reif`) is refused with `UNKNOWN` and the
+constraint named on stderr instead of being guessed at.
+
+That bug was one instance of a pattern, not a branch that went wrong: every handler
+tested a *minimum* argument count, so any argument it did not read was dropped
+silently (`int_abs(xs[1], k, true)` answered with the models of `int_abs(xs[1], k)`,
+under a `==========` marker).  The argument counts are no longer guessed from the
+handlers: `tools/gen_fz_arity.py` reads `flatzinc_builtins.mzn` from
+`MiniZinc/libminizinc` and writes `src/fz_arity.inc` (96 names, every declared arity
+per name), and the reader declines a model whose constraint does not match, naming
+the predicate and both counts (§11.35).  Only the builtin vocabulary is checked: the
+`fzn_*` globals cannot be, because their meaning changed between solver generations
+(`fzn_at_most1` is at-most-one over sets in the current library and over a Boolean
+array plus a value in the generation this bridge implements), which the first version
+of the table learned the hard way.  Builds of this file now have a generated
+artefact: rerun the generator when the vocabulary grows, and
+`tools/fzn_arity_verify.py` pins the behaviour.
+
+An audit of the reader's remaining "no verdict" exits found two more declaration
+shapes (§11.36).  An empty domain (`var 5..1: x`, also as an array, a parameter or a
+float) aborted the read and exited 1 with no verdict line, though it is a perfectly
+well-formed model with no solutions: it now answers `=====UNSATISFIABLE=====`.  An
+optional variable (`var opt`, `opt int: p = 3`) either aborted the read or was
+silently dropped -- the model answered as if the declaration were not there -- and
+now declines with a reason, because a value-plus-absent-flag is not representable
+here.  A file with declarations but no solve item is still read as `solve satisfy`;
+that is a documented choice, not a dropped item.  The same audit found one more
+silent drop in the declaration reader itself: `var 1..2..3: z` kept the domain
+`1..2` and discarded the `..3`, because leftovers before the `;` fell into the
+generic "unknown item" skip.  A declaration now has to end with `;`.
+
+The next audit started from the enumerator's output rather than the reader, and found
+a class of *wrong answers* rather than silent drops: both element encoders carried a
+constant offset (1 for `array_*_element`, 0 for `_nonshifted`) instead of the array
+argument's declared index set, so any declared array that is not shaped like the test
+was shifted and lost models -- `_nonshifted` over `array [1..3]` fixed to `[2,3,1]`
+answered `i=1 -> c=3` and dropped `i=3`, the plain form over `array [2..4]` answered
+`(2,3),(3,1)` for the true `(2,2),(3,3),(4,1)`, and a pure-Boolean model hit the same
+copy of the bug in the CP lane.  The offset is now `index_lo` of the array argument
+(`fz_array_arg_lo`), in both lanes; a plain form over a non-1-based array declines by
+name rather than answering a shifted model, since the plain builtins are specified for
+1-based arrays and that is what the `_nonshifted` spellings exist for (§11.37).
+
+The same audit of array arguments found a refusal rather than a shift:
+`array1d(<index set>, [..])` -- the only spelling of an array literal with an explicit
+index set -- was not understood by `parse_array`, so every array-argument predicate at
+once (`int_lin_*`, `bool_clause`, `array_bool_and`, `all_different_int`,
+`array_int_maximum`, the element family) declined a model Gecode reads.  The wrapper is
+now stripped and its index set travels to the element encoders, so a `_nonshifted`
+element over `array1d(2..4, [7,8,9])` subscripts with 2, while an enumerated index set
+declines instead of guessing (§11.38).
+
+The declaration side of the same audit found the worst kind of answer: a parameter
+array sized by counting commas in its initialiser (`p = array1d(1..3, [7,8,9])` -- the
+wrapper's own comma -- or a whole-array alias `q = p`, which has none) disagreed with the
+parser, the fill was skipped, and the model was answered with `calloc`'s zeros: `c = 0;`
+three times, or a confident `=====UNSATISFIABLE=====` once the values were constrained
+away from zero. The text could also override the declaration, silently resizing
+`array [1..4] of int: p = [7,8,9];` to three elements. The initialiser is now parsed and
+authoritative: values and length come from it, a mismatch with a declared extent rejects
+the file, a non-constant element rejects it, and an empty table still reads (§11.39).
+The scalar branch had the same hole in three forms -- an initialiser that does not parse
+(`int: p = [1,2];`), one that names a variable (`int: p = q;` kept only the constant
+part), and a parameter declaration with no initialiser at all (the cell was never
+allocated and every read invented 0) -- plus silent rounding of a fractional value into
+an integer parameter. A parameter's value now has to be a constant the file actually
+gives, integral when the kind is `int`, or the file is rejected as unreadable (§11.40).
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

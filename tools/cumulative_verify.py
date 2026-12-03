@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Differential verifier for the FlatZinc `cumulative` constraint handler.
 
-Generates random small scheduling instances, writes them as FlatZinc, runs
-`fznsolve`, and compares the SAT/UNSAT verdict against an independent brute-force
-enumerator over every start-time combination.
+Generates random small scheduling instances (including zero-duration tasks,
+whose requirement may legitimately exceed the capacity), writes them as FlatZinc,
+runs `fznsolve`, and compares the SAT/UNSAT verdict -- and, on satisfiable
+instances with a small assignment space, the whole `-a` solution count -- against
+an independent brute-force enumerator over every start-time combination.
 
 Usage:  python3 tools/cumulative_verify.py [N] [seed]
 """
@@ -54,6 +56,33 @@ def brute_feasible(tasks, cap):
             return True
     return False
 
+def brute_count(tasks, cap):
+    """Number of feasible start assignments (the -a oracle)."""
+    domains = [list(range(lo, hi + 1)) for lo, hi, _d, _r in tasks]
+    cnt = 0
+    for assign in itertools.product(*domains):
+        lo_t = min(assign[i] for i in range(len(assign)))
+        hi_t = max(assign[i] + tasks[i][2] - 1 for i in range(len(assign)))
+        ok = True
+        for t in range(lo_t, hi_t + 1):
+            used = 0
+            for i, s in enumerate(assign):
+                d, r = tasks[i][2], tasks[i][3]
+                if s <= t < s + d:
+                    used += r
+            if used > cap:
+                ok = False
+                break
+        if ok:
+            cnt += 1
+    return cnt
+
+
+# A zero-duration task occupies no time point, so it can never make a schedule
+# infeasible and its requirement may exceed the capacity (MiniZinc/CP-SAT
+# semantics; the MIP encoder and the oracle both skip d==0).  The CP engine's
+# timetable rule used to return "inconsistent" whenever `use > cap`, which
+# fabricated UNSAT and silently dropped every solution of that model under -a.
 def run_fznsolve(fzn, binary):
     try:
         r = subprocess.run([binary, fzn], capture_output=True, text=True, timeout=30)
@@ -90,10 +119,12 @@ def main():
         for _ in range(n):
             lo = rnd.randint(1, 3)
             hi = lo + rnd.randint(0, 2)   # domain size <= 3
-            d = rnd.randint(1, 2)
-            r = rnd.randint(1, 2)
+            # d == 0 is legal and must be ignored by every engine; r may also
+            # exceed the capacity when the task occupies nothing.
+            d = rnd.randint(0, 2)
+            r = rnd.randint(1, 3)
             tasks.append(((lo, hi), d, r))
-        cap = rnd.randint(2, 4)
+        cap = rnd.randint(1, 4)
         # avoid absurdly large brute-force enumeration
         prod = 1
         for t in tasks:
@@ -117,6 +148,23 @@ def main():
                 print(f.read())
             if mismatches > 5:
                 break
+        # A verdict alone cannot see a lost solution: on satisfiable instances
+        # with a small assignment space, require the -a enumeration to be the
+        # whole model set.
+        if expect and prod <= 300:
+            want = brute_count(bt, cap)
+            r = subprocess.run([binary, "-a", fzn], capture_output=True, text=True, timeout=60)
+            # one "----------" per printed solution (a trailing "=========="
+            # closes the -a stream); counting `sN = ` lines would count one line
+            # per task, not per solution
+            gotn = r.stdout.count("----------")
+            if gotn != want:
+                mismatches += 1
+                print(f"MISMATCH trial {trial}: -a printed {gotn} of {want} solutions")
+                with open(fzn) as f:
+                    print(f.read())
+                if mismatches > 5:
+                    break
         checked += 1
     print(f"cumulative_verify: OK={checked} MISMATCH={mismatches} UNKNOWN={unknowns} "
           f"(N={N}, seed={seed})")

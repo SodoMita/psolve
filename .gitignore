@@ -22,3 +22,8 @@ psw_test
 build/
 cert_inject
 presolve_selftest
+sat-selftest
+
+# ASan/UBSan build and fuzz scratch output
+fznsolve_asan
+case.fzn

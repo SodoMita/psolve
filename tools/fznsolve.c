@@ -20,8 +20,15 @@ static Options parse_args(int argc, char**argv){
         if (strcmp(argv[a], "-s") == 0) o.show_stats = 1;
         else if (strcmp(argv[a], "-v") == 0) o.verbose = 1;
         else if (strcmp(argv[a], "-a") == 0 || strcmp(argv[a], "--all-solutions") == 0) o.all_solutions = 1;
-        else if (strcmp(argv[a], "-f") == 0 || strcmp(argv[a], "--free-search") == 0) ;
-        else if (strcmp(argv[a], "-p") == 0 && a+1 < argc) a++;
+        /* Accepted for MiniZinc driver compatibility, but they change nothing:
+           say so instead of swallowing them, because a user who asks for 8
+           threads and gets one has no way to tell from the output. */
+        else if (strcmp(argv[a], "-f") == 0 || strcmp(argv[a], "--free-search") == 0)
+            fprintf(stderr, "fznsolve: -f/--free-search: free search is the only strategy; flag ignored\n");
+        else if (strcmp(argv[a], "-p") == 0 && a+1 < argc) {
+            fprintf(stderr, "fznsolve: -p %s: solving is single-threaded; flag ignored\n", argv[a+1]);
+            a++;
+        }
         else if (strcmp(argv[a], "-n") == 0 && a+1 < argc) o.node_limit = atol(argv[++a]);
         else if (strcmp(argv[a], "-t") == 0 && a+1 < argc) o.time_ms = atol(argv[++a]);
         else if (argv[a][0] != '-') o.path = argv[a];
@@ -34,7 +41,7 @@ int main(int argc,char**argv)
     Options opt = parse_args(argc, argv);
     if (!opt.path) { fprintf(stderr,"usage: %s [options] <problem.fzn>\n",argv[0]);
         fprintf(stderr,"  -a/--all-solutions  enumerate all solutions / improving incumbents\n");
-        fprintf(stderr,"  -n N   node limit   -t MS   time limit (s)   -s stats   -v verbose\n"); return 1; }
+        fprintf(stderr,"  -n N   node limit   -t MS   time limit in milliseconds   -s stats   -v verbose\n"); return 1; }
 
     /* Resolve the path into a volatile-qualified copy before setjmp so the
        compiler cannot hold the pointer in a callee-saved register that
@@ -67,7 +74,15 @@ int main(int argc,char**argv)
 
     {
         struct timespec t0,t1; clock_gettime(CLOCK_MONOTONIC,&t0);
-        if (fz_read((const char*)pathbuf, &m) != 0) { psolve_frame_pop(&ef); rc = 1; goto done; }
+        if (fz_read((const char*)pathbuf, &m) != 0) {
+            /* Never exit 1 without saying so: an empty stdout plus a nonzero
+               status is indistinguishable from a crash (and, with -a, from an
+               empty model set).  The reader may already have named the exact
+               offence (e.g. "unexpected character"); this line says which file
+               and that no verdict was produced. */
+            fprintf(stderr, "fznsolve: cannot read %s: malformed model or a declaration the reader does not support (no verdict)\n", pathbuf);
+            psolve_frame_pop(&ef); rc = 1; goto done;
+        }
         fz_solve(&m, &sol);
         /* roadmap 6.4: verdict-printing exits pass the unified evidence
            entry point.  Two FlatZinc lanes are checked here:
@@ -120,19 +135,61 @@ int main(int argc,char**argv)
     }
     psolve_frame_pop(&ef);
 
+    /* Never print a model that violates the model on disk: every declared
+       variable must satisfy its own domain, whatever lane answered. */
+    int said_domain = 0;
+    if (opt.all_solutions && fz_saw_bad_solution()) {
+        fprintf(stderr, "fznsolve: an enumerated solution violates a declared domain "
+                        "(a variable left unassigned or out of range): no complete enumeration\n");
+        sol.status = 2;
+        said_domain = 1;
+    }
+    if (!opt.all_solutions && sol.status == 0 && sol.x && m.nvars > 0 &&
+        !fz_solution_domains_ok(&m, &sol)) {
+        fprintf(stderr, "fznsolve: the assignment violates a declared domain "
+                        "(a variable left unassigned or out of range): no verdict\n");
+        sol.status = 2;
+        said_domain = 1;
+    }
     fz_print_solution(&m, &sol);
-    if (m.solve_kind != 0 && sol.status == 0 && !opt.all_solutions)
+    if (m.solve_kind != 0 && (sol.status == 0 || sol.status == 5) && !opt.all_solutions)
         printf("%%%%mzn-stat: objective=%.15g\n", sol.obj);
     if (opt.show_stats) {
         printf("%%%%mzn-stat: intVariables=%d\n", sol.nvars);
         printf("%%%%mzn-stat: nodes=%ld\n", sol.nodes);
         printf("%%%%mzn-stat: farkasCerts=%ld\n", sol.farkas_certs);
         printf("%%%%mzn-stat: exactResolves=%ld\n", sol.fx_solves);
-        if (m.solve_kind != 0 && sol.status == 0)
+        if (m.solve_kind != 0 && (sol.status == 0 || sol.status == 5))
             printf("%%%%mzn-stat: objectiveBound=%.15g\n", sol.best_bound);
-        printf("%%%%mzn-stat: solveTime=%.3f\n", secs);
+        printf("%%%%mzn-stat: solveTime=%.6f\n", secs);   /* microsecond resolution */
         printf("%%%%mzn-stat-end\n");
     }
+    /* Search annotations are advisory, and the CP search applies the two
+       choices it has an exact counterpart for (first_fail/input_order,
+       indomain_min/indomain_max) for the variables the annotation names.  Report
+       the ones that were NOT applied -- a strategy this engine cannot express, a
+       seq_search, or an annotation on a model a non-CP lane answered -- instead
+       of leaving the reader to assume the hint took effect. */
+    if (m.search_ann && !sol.search_honored) {
+        char buf[200];
+        size_t n = strlen(m.search_ann);
+        snprintf(buf, sizeof buf, "%.160s", m.search_ann);
+        fprintf(stderr, "fznsolve: search annotation not applied (unsupported strategy, or the answering lane has no decision strategies): %s%s\n",
+                buf, n >= 160 ? "..." : "");
+    }
+    /* status 4 is "a search limit truncated the search", and it prints as
+       =====UNKNOWN===== like every other honest decline.  Say WHICH limit: the
+       MIP lane's default node cap (200000) is otherwise invisible, so a large
+       model would just answer UNKNOWN with no hint that -n (or a bound) lifts
+       it.  The time limit goes through the same path. */
+    if (sol.status == 4)
+        fprintf(stderr, "fznsolve: search truncated after %ld nodes (node limit %ld, time limit %ld ms): no proven verdict\n",
+                sol.nodes, opt.node_limit, opt.time_ms);
+    /* UNKNOWN is a legitimate answer but never an unexplained one: if no lane,
+       no reader and no limit said why, say that much. */
+    if ((sol.status == 2 || sol.status == 4) && !fz_diagnosed() && !said_domain && sol.status != 4)
+        fprintf(stderr, "fznsolve: no lane could certify a verdict for this model "
+                        "(an unsupported form, or values outside the exact range): no verdict\n");
     if (opt.verbose && sol.status != 0)
         fprintf(stderr, "fznsolve: status=%d nodes=%ld\n", sol.status, sol.nodes);
 done:

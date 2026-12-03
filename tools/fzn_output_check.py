@@ -504,15 +504,27 @@ def check_model(m, decls, stdout, all_mode):
             return "WRONG", ("enumeration mismatch: bf=%d printed=%d (%s)"
                              % (len(want), len(seen), detail))
     if all_mode and sense != 'satisfy':
-        if sense == 'max':
-            if not all(objs[i] > objs[i - 1] for i in range(1, len(objs))):
-                return "WRONG", "-a maximize objectives not improving: %s" % (objs,)
-        else:
-            if not all(objs[i] < objs[i - 1] for i in range(1, len(objs))):
-                return "WRONG", "-a minimize objectives not improving: %s" % (objs,)
-        if bf_best is not None and objs[-1] != bf_best:
-            return "WRONG", ("-a final incumbent %s != brute optimum %s"
-                             % (objs[-1], bf_best))
+        # `-a` under an objective enumerates EVERY optimal solution (MiniZinc's
+        # contract; MINIZINC_ANALYSIS §11.10), so the sequence is not a chain of
+        # improving incumbents: each printed objective equals the optimum, and the
+        # printed projections are exactly the optimal ones.
+        if bf_best is None:
+            return "WRONG", "-a optimize without a brute-force optimum"
+        off = [o for o in objs if o != bf_best]
+        if off:
+            return "WRONG", ("-a optimize printed a non-optimal objective %s "
+                             "(optimum %s)" % (off[0], bf_best))
+        want = set(projection(s, decls) for s in sols_bf if s[objvar] == bf_best)
+        if seen != want:
+            miss = want - seen
+            extra = seen - want
+            detail = []
+            if miss:
+                detail.append("missing e.g. %s" % (next(iter(miss)),))
+            if extra:
+                detail.append("extra e.g. %s" % (next(iter(extra)),))
+            return "WRONG", ("-a optimize enumeration mismatch: bf=%d printed=%d (%s)"
+                             % (len(want), len(seen), "; ".join(detail)))
     if stats_obj and (all_mode or sense == 'satisfy'):
         return "WRONG", "objective echo present outside plain optimize"
     return "OK", "sat"
