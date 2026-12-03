@@ -93,7 +93,7 @@ tools/pgs_vs_lp.o: tools/pgs_vs_lp.c src/pgs.h src/pgs_fixed.h src/qp.h src/solv
 fznsolve: src/fzn.o src/mip.o src/err.o src/solver.o src/splu.o src/lu.o src/kernels.o src/parser.o src/fx.o src/cert.o src/sat.o tools/fznsolve.o
 	$(CC) $(CFLAGS) $(CFLAGS_EXTRA) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
-src/fzn.o: src/fzn.c src/fzn.h src/solver.h src/err.h src/fz_cp.inc src/fz_set.inc src/sat.h
+src/fzn.o: src/fzn.c src/fzn.h src/solver.h src/err.h src/fz_cp.inc src/fz_set.inc src/fz_arity.inc src/sat.h
 src/sat.o: src/sat.c src/sat.h src/err.h
 	$(CC) $(CFLAGS) $(CFLAGS_EXTRA) -I src -c -o $@ $<
 

@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <time.h>
+#include "fz_arity.inc"
 
 /* ------------------------------------------------------------------ */
 /* Lexer                                                               */
@@ -932,6 +933,25 @@ int fz_read(const char*path,FZModel*m)
                                 psolve_free(c->pred); c->pred=nm;
                                 break;
                             }
+                    }
+                    /* The handlers test a minimum arity, so an argument they do
+                       not read is dropped without a word.  Check the count
+                       against the FlatZinc declaration (src/fz_arity.inc) and
+                       decline the model rather than answer the constraint minus
+                       an argument. */
+                    if(!m->bad_arity&&!fz_arity_ok(c->pred,c->nargs)){
+                        char take[32]="?"; fz_arity_desc(c->pred,take,sizeof take);
+                        char item[240]=""; size_t used=0;
+                        used+=(size_t)snprintf(item+used,sizeof item-used,"%s(",c->pred);
+                        for(int a=0;a<c->nargs&&used<sizeof item-8;a++)
+                            used+=(size_t)snprintf(item+used,sizeof item-used,"%s%.100s",
+                                                  a?", ":"",c->args[a]);
+                        snprintf(item+used,sizeof item-used,")");
+                        char why[400];
+                        snprintf(why,sizeof why,
+                                 "constraint \"%s\" has %d argument%s, but %s takes %s",
+                                 item,c->nargs,c->nargs==1?"":"s",c->pred,take);
+                        m->bad_arity=psolve_strdup(why);
                     }
                     continue;
                 }
@@ -7884,6 +7904,13 @@ void fz_solve(const FZModel*m,FZSolution*sol)
                        "(a bare boolean formula): no verdict\n",m->bad_constr);
         sol->status=2;return;
     }
+    /* A constraint whose argument count does not match its FlatZinc declaration
+       (see FZModel.bad_arity): every handler reads a *minimum* number of
+       arguments, so answering would answer the constraint minus one of them. */
+    if(m->bad_arity){
+        FZ_SAY("flatzinc: %s -- no verdict\n",m->bad_arity);
+        sol->status=2;return;
+    }
     /* Integer data the reader cannot hold exactly (see FZModel.inexact_int):
        every lane starts from doubles, so the model has already been rounded and
        any verdict would be about a different model than the one on disk. */
@@ -8270,6 +8297,7 @@ void fz_model_free(FZModel*m){
     psolve_free(m->objective.idx);psolve_free(m->objective.coef);psolve_free(m->file);
     psolve_free(m->search_ann);m->search_ann=NULL;
     psolve_free(m->bad_constr);m->bad_constr=NULL;
+    psolve_free(m->bad_arity);m->bad_arity=NULL;
     psolve_free(m->dup_decl);m->dup_decl=NULL;
     psolve_free(m->search.prio);m->search.prio=NULL;m->search.nprio=0;
     psolve_free(m->objective_bad);m->objective_bad=NULL;

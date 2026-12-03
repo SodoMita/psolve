@@ -2313,6 +2313,81 @@ on all three lanes, six relations x three lanes), the four malformed-arity refus
 node cap with 83 617 / 91 806 / 87 712 of 114 688 / 114 688 / 172 032 models.
 `OK=512 WRONG=0` on this tree, `OK=187 WRONG=25` on `4099638`.
 
+### 11.35 The argument count comes from the declarations, not from the handler (2026-11-25)
+
+§11.34 ended with a reader bug found by a differential probe: `bool_le(x, y, r)`,
+three arguments to a two-argument predicate, was the reified relation on the SAT
+lane and the plain assertion on the CP and row lanes.  The cause was not that one
+branch: *every* handler in the bridge tested `nargs < expected` before reading its
+arguments, so an argument no handler read was dropped without a word.  A sweep over
+38 predicates with one extra argument appended found 24 that answered anyway, under
+a `==========` marker:
+
+| constraint | what it answered |
+|---|---|
+| `int_abs(xs[1], k, true)` | the models of `int_abs(xs[1], k)` |
+| `int_lin_eq_reif(as, xs, k, r, true)` | the models of the four-argument form |
+| `array_int_element(k, [1, 2], k, true)` | the models of the three-argument form |
+| `set_in(xs[1], 1..2, true)` | the models of `set_in(xs[1], 1..2)` |
+| `fzn_all_different_int([xs[1], xs[2]], true)` | the models of the one-argument form |
+
+Each of those is a verdict about a model that is not the model on disk, under a
+completion marker.
+
+**The fix is a table, not a sweep of 134 guard sites.**  Guessing an arity from the
+code is what produced the bug, so the arities are read from the declarations:
+`tools/gen_fz_arity.py` reads `share/minizinc/std/flatzinc_builtins.mzn` from
+`MiniZinc/libminizinc` and writes `src/fz_arity.inc` -- the 96 names of the FlatZinc
+builtin vocabulary that this bridge handles -- and the reader compares the parsed
+argument count with it.  A mismatch declines the model whole:
+
+    flatzinc: constraint "int_abs(xs[1], k, true)" has 3 arguments, but int_abs takes 2 -- no verdict
+
+**Why only that one file, and not the whole stdlib.**  A first version of the
+generator took every `predicate` declaration under `share/minizinc/std` (740 files,
+801 names, 246 names of interest) and `fzn_globals_verify` immediately failed with
+60 new `UNKNOWN`s.  The reason is worth recording, because it is a trap for any
+name-keyed table: the `fzn_*` globals carry different meanings in different solver
+generations.  `fzn_at_most1` is declared in the current library as at-most-one over
+*an array of sets*, one argument (`share/minizinc/std/fzn_at_most1.mzn`), and the
+Gecode generation this bridge implements spells at-most-one over a *Boolean array
+with a value*, two arguments.  `fzn_span` is four arguments of optional types there
+and three integers here.  A table built from the library therefore refused working
+models -- and answering that with a name-prefix rule (`fzn_` stripped and looked up
+again, `gecode_` not) made it worse, because `fzn_at_most1` then picked up the
+*set* form's arity.
+
+`flatzinc_builtins.mzn` does not have that problem: it is the FlatZinc builtin
+vocabulary, the predicates MiniZinc emits for any solver, one stable signature per
+name.  Everything else keeps the old behaviour and is listed by the gate: the
+globals (`all_different`, `at_most1`, `span`), the `fzn_*`/`gecode_*`/`ortools_*`
+alias families, `*_imp`, `bool_lin_ne`, and `bool_ge`/`bool_gt` (MiniZinc rewrites
+`x >= y` to `bool_le(y, x)`, so those names are this bridge's own).  A guessed entry
+for any of them would be the same mistake in a new place.
+
+Two smaller decisions:
+
+* **Every declared arity is allowed**, because a name can be declared more than once
+  in the builtins file (`int_lin_eq` style overloads are not present, but
+  `bool_and`/`bool_or`/`bool_xor` are declared binary and this bridge also accepts
+  the deprecated array spelling under the canonical name, §11.33).  The table can
+  only refuse counts that nothing declares, so it cannot turn a model MiniZinc emits
+  into `UNKNOWN`.
+* **The three-argument relation spelling stays a tolerance** (§11.34): it is
+  normalised to `_reif` *before* the arity check, so `int_eq(x, y, r)` is the
+  reified relation on every lane rather than a call that dropped `r`.
+
+Gate: `tools/fzn_arity_verify.py`.  52 checks over 27 predicates: the well-formed
+model is answered, and the same model with an argument added -- or dropped, where
+the shorter count is itself declared -- is `=====UNKNOWN=====` with no model block,
+the predicate named and the counts on stderr.  A tolerated-spelling leg compares each
+three-argument relation with its `_reif` form on every lane (18 checks), and the
+unchecked names are printed in the summary so the gap stays visible.  `OK=69
+WRONG=0` on this tree, `OK=6 WRONG=63` on `4099638`.  The one gate leg that had to
+change with it is the malformed-arity leg of §11.34's `boolean_relations()`, which
+asserted the older `cannot be encoded` wording; it now accepts any message that
+names the constraint.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

@@ -370,6 +370,21 @@ under a `==========` marker.  A three-argument relation is now normalised to its
 arity (1, 4, or two arguments to `_reif`) is refused with `UNKNOWN` and the
 constraint named on stderr instead of being guessed at.
 
+That bug was one instance of a pattern, not a branch that went wrong: every handler
+tested a *minimum* argument count, so any argument it did not read was dropped
+silently (`int_abs(xs[1], k, true)` answered with the models of `int_abs(xs[1], k)`,
+under a `==========` marker).  The argument counts are no longer guessed from the
+handlers: `tools/gen_fz_arity.py` reads `flatzinc_builtins.mzn` from
+`MiniZinc/libminizinc` and writes `src/fz_arity.inc` (96 names, every declared arity
+per name), and the reader declines a model whose constraint does not match, naming
+the predicate and both counts (§11.35).  Only the builtin vocabulary is checked: the
+`fzn_*` globals cannot be, because their meaning changed between solver generations
+(`fzn_at_most1` is at-most-one over sets in the current library and over a Boolean
+array plus a value in the generation this bridge implements), which the first version
+of the table learned the hard way.  Builds of this file now have a generated
+artefact: rerun the generator when the vocabulary grows, and
+`tools/fzn_arity_verify.py` pins the behaviour.
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

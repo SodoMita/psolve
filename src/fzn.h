@@ -139,6 +139,11 @@ typedef struct {
        branch and be dropped silently, so the model answered was the model minus
        that item.  fz_solve declines with the item quoted instead. */
     char *bad_constr;
+    /* A constraint whose argument count does not match its FlatZinc declaration
+       (`int_abs(x, y, z)`): every handler reads a minimum number of arguments,
+       so it would answer the constraint minus the extra one.  The message names
+       the predicate and both counts; fz_solve declines with it. */
+    char *bad_arity;
     /* A name declared twice (`var 1..3: x; var 1..9: x;`).  find_decl() binds
        constraints to the first declaration and the printer prints both, so the
        run used to print two different values for one name.  FlatZinc forbids

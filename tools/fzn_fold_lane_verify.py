@@ -411,7 +411,7 @@ def boolean_relations():
                 problems.append("printed %d model(s) for a malformed arity" % len(got))
             if marker != "=====UNKNOWN=====":
                 problems.append("marker=%s" % marker)
-            if "cannot be encoded" not in result.stderr:
+            if cons.split("(")[0] not in result.stderr:
                 problems.append("stderr does not name the constraint: %r"
                                 % result.stderr.strip()[:40])
             if problems:
