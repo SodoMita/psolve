@@ -797,7 +797,9 @@ a name with no implementation literal must answer UNKNOWN.  Note that this class
 of bug is invisible to `fzn_globals_verify.py`, which only asks whether the
 models it generates are solved correctly.
 
-Gate: `fzn_unknown_pins: OK=62 WRONG=0 (31 cases × single/`-a`)`, of which the
+Gate: `fzn_unknown_pins: OK=73 WRONG=0 (37 cases × single/`-a`, 73 runs)` — the
+pins grew with 11.21/11.22/11.26/11.28, the last of them a `-a`-only case with
+its own node limit (11.29) — of which the
 pre-change binary fails 9, and `fzn_builtin_audit: OK=179 WRONG=0 skipped=0
 declined=61/179`.  The pins also cover the deliberate declines (`float_sin`,
 `float_pow`, `float_floor`, `float_lt_reif`, `mzn_div`, `mzn_mod`, the
@@ -1925,6 +1927,46 @@ wrong (`parity_xor_10..14`, `xor_free_4`, `xor_const_true`, `xor_repeat_pair`,
 with `parity_xor_14` still 0 blocks / UNKNOWN after 51 s); the fixed binary
 passes all 25 in 0.7 s, and clean under ASan+UBSan.
 `tools/fzn_bool_diff.py` gains the twelve-operand parity (1492 -> 1498 models).
+
+### 11.29 A parity next to an integer variable is still exponential
+
+11.28 fixed the canonical folds for pure-Boolean models.  The SAT lane's contract
+is "all decision variables Boolean" (§12), so one integer variable is enough to
+send the same parity back to the CP fold -- and there the chain of linear rows
+propagates from one end only, so the search grows by roughly a factor of two per
+operand:
+
+| `bool_xor(xs, true)` + `var 0..1: k; k = 1;` | nodes under `-a` | result |
+| --- | --- | --- |
+| k = 10 | 13 311 | 512 models |
+| k = 11 | 28 671 | 1024 models |
+| k = 12 | 61 439 | 2048 models, 3.3 s |
+| k = 13 | 100 000 (cap) | **declines**, 0 blocks |
+| k = 14 | 200 000 (cap) | **declines**, 0 blocks, 43 s |
+| k = 16 | -- | no model found in 300 s; `-t 3000` declines after 17 156 nodes |
+
+Nothing is wrong here: the decline is explicit (`=====UNKNOWN=====` plus
+`search truncated after … nodes`, no `==========`, no block that would pretend
+the enumeration is complete), and `-n`/`-t` bound it -- `-a -n 2000` answers
+UNKNOWN in 0.13 s.  What it is, is a capability gap: the same parity as a
+pure-Boolean model answers in 0.11 s (11.28).  The contract is why: the lane
+declines as soon as one variable is not Boolean, and the CP fold is a linear
+encoding with weak propagation, not a parity propagator.
+
+`tools/fzn_unknown_pins.py` gains `parity_mixed_14_nodecap` (a `-a`-only case
+with `-n 2000`, so the pin runs in 0.2 s) to keep it that way: a truncated
+enumeration of the parity must stay UNKNOWN rather than be rounded up into a
+complete verdict, which is the failure mode a "just print what you have" change
+would introduce.  The pin tool itself now accepts per-case options and a mode
+restriction for cases whose single-solve answer is cheap and correct while only
+the enumeration must decline.
+
+A real fix needs one of two things, neither of which is an encoding change: a
+parity propagator (count the assigned trues; the last unassigned operand is
+forced) to replace the chain in the CP lane, or extracting the pure-Boolean
+sub-problem and handing it to the SAT lane -- which means giving the lane a
+mixed-integer interface it deliberately does not have.  Both are listed in
+docs/ROADMAP.md rather than attempted here.
 
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 

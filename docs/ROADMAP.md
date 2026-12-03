@@ -331,6 +331,18 @@ models can still need many B&B nodes (a weak relaxation, not a wrong answer),
 and real-time CSPs are still better served by a propagation-based engine in the
 consuming project.
 
+### Known Phase 3 limitation: a parity next to an integer variable
+The Boolean SAT lane only takes models whose decision variables are all Boolean,
+so `bool_xor(xs, r)` in a model that also mentions an integer variable falls to
+the CP lane, whose parity fold is a chain of linear rows propagating from one
+end: the `-a` search needs about twice as many nodes per extra operand (13 311
+nodes at 10 operands, 61 439 at 12, the 200 000-node cap at 14), and past 13
+operands it declines instead of answering (docs/MINIZINC_ANALYSIS.md §11.29).
+Two ways out, both larger than an encoding change: a real parity propagator in
+the CP engine (count the assigned trues, force the last unassigned operand), or
+extracting the pure-Boolean sub-problem and handing it to the SAT lane, which
+needs a mixed-integer interface the lane deliberately does not have.
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

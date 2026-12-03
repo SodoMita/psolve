@@ -176,6 +176,21 @@ CASES = [
     ("nonlinear_product",
      "array [1..2] of var 1..3: q :: output_array([1..2]);\n"
      "constraint int_eq(q[1]*q[2], 4);\nsolve satisfy;\n", "UNKNOWN"),
+    # ---- a canonical parity inside a *mixed* model (docs §11.29) -----------
+    # An all-Boolean model answers this on the SAT lane in 0.1 s (11.28).  Here
+    # an integer companion variable keeps the model out of that lane, so the CP
+    # fold does the work -- and its search reaches the node budget long before
+    # it enumerates the 8192 parity models.  That is a capability limit, not a
+    # wrong answer, and the pin is that the truncated enumeration stays UNKNOWN
+    # (no solution block, no `==========`) instead of being rounded up into a
+    # complete verdict.
+    ("parity_mixed_14_nodecap",
+     "array [1..14] of var bool: xs :: output_array([1..14]);\n"
+     "var 0..1: k :: output_var;\n"
+     "constraint bool_xor(xs, true);\n"
+     "constraint k = 1;\n"
+     "solve satisfy;\n",
+     "UNKNOWN", {"opts": ("-n", "2000"), "modes": ("all",)}),
 ]
 
 
@@ -213,9 +228,17 @@ def classify(out, expect):
 def main():
     verbose = "-v" in sys.argv[1:]
     ok = wrong = 0
-    for label, text, expect in CASES:
+    for entry in CASES:
+        # A case may carry a 4th field restricting it: {"opts": ("-n", "2000"),
+        # "modes": ("all",)}.  Used by the pins whose single-solve answer is
+        # cheap while only the enumeration has to decline.
+        label, text, expect = entry[0], entry[1], entry[2]
+        spec = entry[3] if len(entry) > 3 else {}
+        extra = spec.get("opts", ())
         for opts, mode in (((), "single"), (("-a",), "all")):
-            proc = run_fzn(text, *opts)
+            if spec.get("modes") and mode not in spec["modes"]:
+                continue
+            proc = run_fzn(text, *opts, *extra)
             if proc is None:
                 print(f"[{label}.{mode}] timeout -> WRONG")
                 wrong += 1
