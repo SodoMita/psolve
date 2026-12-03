@@ -911,6 +911,28 @@ int fz_read(const char*path,FZModel*m)
                     }
                     if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0)ti++;
                     c->nargs=na;c->next=m->constr;m->constr=c;m->nconstr++;
+                    /* A two-argument relation written with three arguments is
+                       the reified form: `bool_le(x, y, r)` means
+                       `bool_le_reif(x, y, r)`.  The SAT lane always read it that
+                       way, while the CP and row lanes dropped the third argument
+                       and asserted the plain relation -- so one model meant two
+                       different things depending which lane answered it, and the
+                       dropped argument could only show up as extra models.
+                       Normalise here and let each lane's arity check reject every
+                       other shape instead of ignoring an argument. */
+                    if(c->nargs==3){
+                        static const char *two_to_three[]={
+                            "bool_eq","bool_ne","bool_le","bool_lt","bool_ge","bool_gt",
+                            "int_eq","int_ne","int_le","int_lt","int_ge","int_gt",NULL };
+                        for(int q=0;two_to_three[q];q++)
+                            if(strcmp(c->pred,two_to_three[q])==0){
+                                size_t L=strlen(c->pred)+6;
+                                char *nm=(char*)psolve_malloc(L);
+                                snprintf(nm,L,"%s_reif",c->pred);
+                                psolve_free(c->pred); c->pred=nm;
+                                break;
+                            }
+                    }
                     continue;
                 }
                 /* Not a predicate call: read the whole item, then rewrite it
@@ -3337,7 +3359,7 @@ static int handle_constraint(FZModel*m,Builder*b,FZConstr*c)
        strcmp(p,"int_lt")==0||strcmp(p,"float_lt")==0||strcmp(p,"bool_lt")==0||
        strcmp(p,"int_ge")==0||strcmp(p,"float_ge")==0||strcmp(p,"bool_ge")==0||
        strcmp(p,"int_gt")==0||strcmp(p,"float_gt")==0||strcmp(p,"bool_gt")==0){
-        if(c->nargs<2)return -1;
+        if(c->nargs!=2)return -1;   /* the 3-argument spelling was normalised to _reif */
         if(parse_lin(m,c->args[0],&l1)!=0)return -1;
         if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);return -1;}
         Lin dd;memset(&dd,0,sizeof(dd));
@@ -4618,7 +4640,7 @@ reg_done:
        strcmp(p,"bool_le_imp")==0||strcmp(p,"bool_lt_imp")==0||
        strcmp(p,"bool_ge_imp")==0||strcmp(p,"bool_gt_imp")==0||
        strcmp(p,"bool_ne_imp")==0){
-        if(c->nargs<3)return -1;
+        if(c->nargs!=3)return -1;
         int is_imp = (strstr(p,"_imp")!=NULL);
         Lin l1,l2,rb;
         if(parse_lin(m,c->args[0],&l1)!=0)return -1;
@@ -7439,7 +7461,10 @@ static int fz_sat_try(const FZModel*m,FZSolution*sol)
         if(fz_satc_rel_code(p)>=0){                      /* x R y  /  x R y <-> b */
             int rel=fz_satc_rel_code(p);
             SatOperand a,b,bb;
-            if(c->nargs<2){fail=1;break;}
+            /* `_reif` is the three-argument form and the bare name the two; the
+               reader turns a three-argument bare name into `_reif`, so any other
+               arity is a malformed model rather than one this lane can guess. */
+            if(c->nargs!=(strstr(p,"_reif")?3:2)){fail=1;break;}
             if(satc_operand((FZModel*)m,c->args[0],&a)!=0){fail=1;break;}
             if(satc_operand((FZModel*)m,c->args[1],&b)!=0){fail=1;break;}
             int reif=0;

@@ -351,6 +351,25 @@ The remaining limit is the 200 000-node cap against the number of models: with a
 free companion at k = 16 the parity run prints 161 898 blocks and stops with an
 honest `=====UNKNOWN=====` (§11.30).  Raising it is a budget decision, not a fix.
 
+### Fixed in Phase 3: the rest of the Boolean row vocabulary
+The same diagnosis applied to the relations that are not folds: `bool_not`,
+`bool2int`, `bool_clause_reif` and the six scalar Boolean relations were encoded by
+the CP builder but not marked `motivating`, so a mixed model whose only structure
+was one of those rows took the MIP catalog (7-42 s at k = 12, and truncation at
+k = 13).  They are marked now -- mixed `bool_not` 7.81 s -> 0.22 s, `bool2int`
+4.45 s -> 0.05 s, `bool_le(x, y)` 41.74 s -> 0.38 s, and a reified clause went from
+no CP encoding at all to 0.22 s -- while the integer spellings deliberately stay
+on the LP/MIP lane, where they belong (`int_le(x, y)` unchanged at 42 s, §11.34).
+
+Writing the differential probe for that change turned up a reader bug of the
+`UNKNOWN`-vs-wrong-answer kind: `bool_le(x, y, r)`, three arguments to a
+two-argument predicate, was read as the reified relation by the SAT lane and as the
+plain assertion by the CP and row lanes, which dropped `r` and printed extra models
+under a `==========` marker.  A three-argument relation is now normalised to its
+`_reif` name in the reader and every lane checks the arity exactly; a malformed
+arity (1, 4, or two arguments to `_reif`) is refused with `UNKNOWN` and the
+constraint named on stderr instead of being guessed at.
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

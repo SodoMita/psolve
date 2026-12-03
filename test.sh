@@ -610,7 +610,10 @@ python3 tools/fzn_sat_lane_verify.py || { echo "fzn_sat_lane_verify: FAIL"; exit
 # folds under `solve maximize/minimize`, where the optimal set must match brute
 # force (a non-linear fold record also flips optimization onto the CP engine).  Half a gate otherwise: every
 # earlier repeated-element fold case fed the SAT lane a pure-Boolean model, which
-# is exactly how the 11.25 row bug stayed invisible.
+# is exactly how the 11.25 row bug stayed invisible.  The same gate pins the rest
+# of the Boolean row vocabulary (11.34): `bool_le(x, y, r)` and `bool_le_reif(x, y, r)`
+# must print the same set on every lane, a malformed arity must answer UNKNOWN
+# without printing a model, and several of these rows must enumerate past k = 13.
 python3 tools/fzn_fold_lane_verify.py || { echo "fzn_fold_lane_verify: FAIL"; exit 1; }
 # A truncated search is never a silent one (docs/MINIZINC_ANALYSIS.md 11.30):
 # `-a` used to print =====UNKNOWN===== only when it had printed *no* model, so a

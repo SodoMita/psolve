@@ -2884,7 +2884,7 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
                 cp_pred_is(p,"int_lt")||cp_pred_is(p,"int_ge")||cp_pred_is(p,"int_gt")||
                 cp_pred_is(p,"bool_eq")||cp_pred_is(p,"bool_ne")||cp_pred_is(p,"bool_le")||
                 cp_pred_is(p,"bool_lt")||cp_pred_is(p,"bool_ge")||cp_pred_is(p,"bool_gt")){
-            if(c->nargs<2){ok=0;break;}
+            if(c->nargs!=2){ok=0;break;}   /* 3-argument form was normalised to _reif */
             if(parse_lin(m,c->args[0],&l1)!=0){ok=0;break;}
             if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);ok=0;break;}
             Lin dd;memset(&dd,0,sizeof(dd)); lin_into(&dd,&l1,1.0); lin_into(&dd,&l2,-1.0);
@@ -2897,7 +2897,17 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             else if(cp_pred_is(p,"int_ge")||cp_pred_is(p,"bool_ge"))rel=2;
             else rel=4;
             if(cp_make_lin(&rec,&dd,rel)!=0){lin_free(&dd);ok=0;break;} lin_free(&dd);
-            if(cp_pred_is(p,"int_ne")||cp_pred_is(p,"bool_ne")) motivating=1;
+            /* A Boolean relation is 0/1 by construction, so the CP engine is at
+               home on it and `-a` enumeration is 30-130x faster than the MIP
+               all-solutions catalog (docs/MINIZINC_ANALYSIS.md 11.34); the
+               integer spellings stay unmarked so pure integer rows keep going to
+               the lane whose LP relaxation drives them.  Optimization is not
+               affected either way: its own gate below still requires a
+               non-CPK_LIN record. */
+            if(cp_pred_is(p,"int_ne")||cp_pred_is(p,"bool_ne")||
+               cp_pred_is(p,"bool_eq")||cp_pred_is(p,"bool_le")||
+               cp_pred_is(p,"bool_lt")||cp_pred_is(p,"bool_ge")||
+               cp_pred_is(p,"bool_gt")) motivating=1;
         }
         /* ---------- bool_not / bool2int / int_plus / int_minus / int_neg ---------- */
         else if(cp_pred_is(p,"bool_not")){
@@ -2906,12 +2916,14 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);ok=0;break;}
             Lin dd;memset(&dd,0,sizeof(dd)); lin_into(&dd,&l1,1.0); lin_into(&dd,&l2,1.0); dd.constant-=1.0;
             lin_free(&l1);lin_free(&l2); if(cp_make_lin(&rec,&dd,0)!=0){lin_free(&dd);ok=0;break;} lin_free(&dd);
+            motivating=1;
         } else if(cp_pred_is(p,"bool2int")){
             if(c->nargs<2){ok=0;break;}
             if(parse_lin(m,c->args[0],&l1)!=0){ok=0;break;}
             if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);ok=0;break;}
             Lin dd;memset(&dd,0,sizeof(dd)); lin_into(&dd,&l2,1.0); lin_into(&dd,&l1,-1.0);
             lin_free(&l1);lin_free(&l2); if(cp_make_lin(&rec,&dd,0)!=0){lin_free(&dd);ok=0;break;} lin_free(&dd);
+            motivating=1;
         } else if(cp_pred_is(p,"int_plus")||cp_pred_is(p,"int_minus")){
             int minus=(strcmp(p,"int_minus")==0||strcmp(p,"fzn_int_minus")==0);
             if(c->nargs<3){ok=0;break;}
@@ -3679,7 +3691,7 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
                 cp_pred_is(p,"bool_eq_reif")||cp_pred_is(p,"bool_ne_reif")||
                 cp_pred_is(p,"bool_le_reif")||cp_pred_is(p,"bool_lt_reif")||
                 cp_pred_is(p,"bool_ge_reif")||cp_pred_is(p,"bool_gt_reif")){
-            if(c->nargs<3){ok=0;break;}
+            if(c->nargs!=3){ok=0;break;}
             if(parse_lin(m,c->args[0],&l1)!=0){ok=0;break;}
             if(parse_lin(m,c->args[1],&l2)!=0){lin_free(&l1);ok=0;break;}
             if(parse_lin(m,c->args[2],&l3)!=0){lin_free(&l1);lin_free(&l2);ok=0;break;}
@@ -3750,6 +3762,44 @@ static int cp_parse(FZModel*m,CPCR**out_cr,int*out_n,unsigned char*referenced,in
             for(int i=0;i<nneg;i++){ CPT t; if(cp_term_from_lin(&neg[i],&t)!=0 || t.isc){bad=1;break;} rec.terms[i]=t; referenced[t.v]=1; }
             free_lins(pos,npos); free_lins(neg,nneg);
             if(bad){ psolve_free(rec.lvars); psolve_free(rec.terms); ok=0; break; }
+            motivating=1;
+        }
+        /* ---------- bool_clause_reif(pos[], neg[], r): r <-> (∨pos ∨ ¬neg) ----
+           A clause *is* a linear relation over 0/1: `∨pos ∨ ¬neg` holds exactly
+           when `Σpos − Σneg ≥ 1 − |neg|`.  Encoding it as the existing reified
+           row keeps the model inside the CP engine instead of the row encoder's
+           big-M, which is what a mixed model with a reified clause used to pay
+           for (docs/MINIZINC_ANALYSIS.md 11.34).  Nothing new is introduced on
+           the propagation side: `cp_prop_reif` and `cp_verify` already own this
+           record kind. */
+        else if(cp_pred_is(p,"bool_clause_reif")){
+            if(c->nargs<3){ok=0;break;}
+            Lin *pos;int npos; if(parse_array(m,c->args[0],&pos,&npos)!=0){ok=0;break;}
+            Lin *neg=NULL;int nneg=0;
+            if(parse_array(m,c->args[1],&neg,&nneg)!=0){free_lins(pos,npos);ok=0;break;}
+            Lin rl; if(parse_lin(m,c->args[2],&rl)!=0){free_lins(pos,npos);free_lins(neg,nneg);ok=0;break;}
+            CPT rb; int bad=0, flip=0;
+            int rrc=cp_term_from_lin(&rl,&rb);
+            /* `r` may be written `1 - x` (MiniZinc does emit that form); then the
+               record must reify the *complementary* relation by x, which is how a
+               negated reification is expressed here. */
+            if(rrc==-2){ flip=1; }
+            else if(rrc!=0||rb.isc) bad=1;
+            lin_free(&rl);
+            Lin L; memset(&L,0,sizeof(L));
+            for(int i=0;i<npos&&!bad;i++) lin_into(&L,&pos[i],1.0);
+            for(int i=0;i<nneg&&!bad;i++) lin_into(&L,&neg[i],-1.0);
+            L.constant-=(double)(1-nneg);        /* Σpos − Σneg − (1−|neg|) ≥ 0 */
+            free_lins(pos,npos); free_lins(neg,nneg);
+            if(bad||!cp_lin_is_exact(&L)){ lin_free(&L); ok=0; break; }
+            rec.kind=CPK_REIF; rec.rel=flip?3:2; rec.terms=(CPT*)psolve_calloc(1,sizeof(CPT));
+            rec.terms[0]=rb;
+            rec.n=L.n; rec.lvars=(int*)psolve_malloc((size_t)(L.n?L.n:1)*sizeof(int));
+            rec.lcoef=(long long*)psolve_malloc((size_t)(L.n?L.n:1)*sizeof(long long));
+            for(int i=0;i<L.n;i++){ rec.lvars[i]=L.idx[i]; rec.lcoef[i]=(long long)llround(L.coef[i]); referenced[L.idx[i]]=1; }
+            rec.rhs=-(long long)llround(L.constant);
+            lin_free(&L);
+            referenced[rb.v]=1;
             motivating=1;
         }
         /* ---------- set_in ---------- */

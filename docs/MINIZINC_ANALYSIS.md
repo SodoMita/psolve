@@ -2231,6 +2231,88 @@ enumeration that printed a non-optimal model, fails there.
 
 479 checks in 13 s, `OK=479 WRONG=0`.
 
+### 11.34 A Boolean row is cheap; an integer row is not (2026-11-25)
+
+The fold family of §11.33 covers `bool_and/or/xor` over arrays and pairs.  This
+section is the rest of the Boolean vocabulary a mixed model reaches for --
+`bool_not`, `bool2int`, `bool_clause_reif`, and the six scalar relations in both
+their asserted and reified spellings -- with an integer companion so the model
+cannot take the pure-SAT lane:
+
+    array [1..k] of var bool: xs :: output_array([1..k]);
+    var bool: b :: output_var;
+    var 0..k: c :: output_var;
+    constraint <one Boolean constraint>;
+    constraint int_le(c, k);
+    solve satisfy;
+
+`-s -a`, k = 12, before (`4099638`, i.e. the tree of §11.32-11.33) and after.
+The model counts are identical throughout; only the lane changes.
+
+| constraint | before | after |
+|---|---|---|
+| `bool_not(xs[1], b)` | 7.81 s (114 687 nodes) | **0.22 s** (61 439) |
+| `bool2int(xs[1], c)` | 4.45 s (32 767) | **0.05 s** (16 383) |
+| `bool_clause_reif([xs[1]], [xs[2]], b)` | 7.62 s (106 501) | **0.22 s** (61 439) |
+| `bool_le(xs[1], xs[2])` | 41.74 s (159 745) | **0.38 s** (92 159) |
+| `bool_eq(xs[1], xs[2])` | 7.43 s (106 499) | **0.21 s** (61 439) |
+| `bool_le_reif(xs[1], xs[2], b)` | 0.24 s | 0.23 s (already CP) |
+| `int_le(xs[1], xs[2])` -- control | 40.56 s | 42.27 s (**unchanged**) |
+| `int_le_reif(xs[1], xs[2], b)` -- control | 0.22 s | 0.22 s |
+
+Three changes, and the controls say what they are scoped to.
+
+* **Marking.**  The CP builder already encoded `bool_not`, `bool2int` and the six
+  scalar Boolean relations, but did not mark them `motivating`, so a model whose
+  only structure was one of those rows stayed on the MIP all-solutions catalog.
+  `motivating=1` moves an enumeration that visits one catalog node per model onto
+  the CP engine, which reaches the same models in a binary branch tree -- the node
+  counts halve exactly as they did for the fold family.
+* **`bool_clause_reif` had no CP branch at all.**  `r <-> (v pos  or  not v neg)`
+  linearises as
+
+      sum(pos) - sum(neg) >= 1 - |neg|      with r = 1, or r = 0 for the negation
+
+  so it is one `CPK_REIF` record with a `Lin` and a reified term, reusing
+  `cp_prop_reif` and `cp_verify` unchanged.  The result argument may arrive as
+  `1 - x` (MiniZinc negates reifications of negated clauses), which
+  `cp_term_from_lin` reports as `-2`; the builder then flips the relation code
+  (`rel 2` normally, `rel 3` for the flipped form) instead of declining.  53 248
+  models at k = 12, 61 439 nodes -- one branch per model, the same count as
+  `array_bool_element` and `int_eq_reif`.
+* **Integer relations are deliberately left alone.**  `int_le` is not a 0/1 row:
+  the CP engine holds a `Lin` over general integer variables and legitimately does
+  not beat the LP/MIP catalog for the plain assertion, so `int_le(xs[1], xs[2])`
+  is still 42 s and `int_le_reif` still runs on its own CP branch.  Marking it
+  would have been a regression dressed as a speed-up, and the control line in the
+  table exists to catch that.
+
+**The bug the probe found on the way.**  Writing the differential probe, a model
+with `bool_le(xs[1], xs[2], b)` -- three arguments to a two-argument predicate --
+printed *both* `b = false` and `b = true` for `xs = [false, false]`, where
+`x1 <= x2` holds and the reification forces `b = 1`.  The CP and row lanes read
+`c->nargs < 2`, encoded the assertion from the first two arguments, and dropped the
+third; the SAT lane read three arguments as the reified form.  One model therefore
+meant two different things depending on which lane answered it, and on the mixed
+lanes the dropped argument could only show up as extra models under a `==========`
+marker -- a wrong verdict, not an `UNKNOWN`.
+
+The reader now normalises a three-argument `bool_eq/ne/le/lt/ge/gt` and
+`int_eq/...` to the `_reif` name (the reading the SAT lane always had), and every
+lane checks the arity exactly: two arguments for the bare name, three for `_reif`.
+A model with 1, 4, or two arguments to `_reif` is refused with
+`constraint "bool_le" cannot be encoded exactly by any lane` and
+`=====UNKNOWN=====`, printing no model -- the malformed-arity case is the one shape
+where guessing an arity is indistinguishable from dropping a constraint.
+
+Gate: `boolean_relations()` in `tools/fzn_fold_lane_verify.py`.  It pins spelling
+equivalence (`bool_le(x, y, r)` and `bool_le_reif(x, y, r)` must print the same set
+on all three lanes, six relations x three lanes), the four malformed-arity refusals
+(no model, `UNKNOWN`, constraint named on stderr), and k = 13 completions for
+`bool_not`, a reified clause and `bool_le`, where `4099638` stops at the 200 000
+node cap with 83 617 / 91 806 / 87 712 of 114 688 / 114 688 / 172 032 models.
+`OK=512 WRONG=0` on this tree, `OK=187 WRONG=25` on `4099638`.
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

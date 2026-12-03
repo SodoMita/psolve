@@ -347,6 +347,107 @@ def optimization_legs():
                               % ("opt", pred, k, obj, "; ".join(problems)))
     return bad, checks
 
+def boolean_relations():
+    """The Boolean relation family: spelling, arity and cost (§11.34).
+
+    Three properties, each of which the previous tree got wrong somewhere:
+
+    * **spelling equivalence** -- `bool_le(x, y, r)` is the reified relation written
+      with three arguments (`bool_le_reif`).  The SAT lane always read it that way
+      while the CP and row lanes dropped `r` and asserted the plain relation, so the
+      same model meant two different things.  Both spellings must print the same set
+      on every lane;
+    * **arity** -- a relation with 1, 4 or (`_reif`) 2 arguments is a malformed
+      model, not one to guess at: it must answer `UNKNOWN` with no model printed and
+      the predicate named on stderr;
+    * **cost** -- the enumeration of a mixed model whose only structure is one of
+      these relations must complete at k = 13, where the MIP catalog used to stop at
+      the 200 000-node cap (83 617 of 114 688 models for `bool_not`, 91 806 for a
+      reified clause).
+    """
+    def model(cons, k, lane="cp"):
+        extra = {"cp": "var 0..%d: c :: output_var;\nconstraint int_le(c, %d);\n" % (k, k),
+                 "mip": "var 0.0..1.0: t;\nconstraint t = 0.5;\n",
+                 "sat": ""}[lane]
+        return ("array [1..%d] of var bool: xs :: output_array([1..%d]);\n"
+                "var bool: b :: output_var;\n" % (k, k)) + extra + \
+               "constraint %s;\nsolve satisfy;\n" % cons
+
+    def blocks_of(text, keys):
+        blocks, marker, stats, result = run(text)
+        return set(tuple(blk[key] for key in keys) for blk in blocks
+                   if all(key in blk for key in keys)), marker, result
+
+    bad = 0
+    checks = 0
+    # ---- spelling equivalence, on every lane ---------------------------------
+    for rel in ("eq", "ne", "le", "lt", "ge", "gt"):
+        for lane in ("sat", "cp", "mip"):
+            plain = blocks_of(model("bool_%s(xs[1], xs[2], b)" % rel, 3, lane),
+                              ("xs", "b", "c") if lane == "cp" else ("xs", "b"))
+            reif = blocks_of(model("bool_%s_reif(xs[1], xs[2], b)" % rel, 3, lane),
+                             ("xs", "b", "c") if lane == "cp" else ("xs", "b"))
+            problems = []
+            checks += 1
+            if plain[0] != reif[0]:
+                problems.append("3-argument spelling differs from _reif: "
+                                "%d vs %d models" % (len(plain[0]), len(reif[0])))
+            for label, res in (("plain", plain), ("reif", reif)):
+                if res[1] != "==========":
+                    problems.append("%s marker=%s" % (label, res[1]))
+            if problems:
+                bad += 1
+                print("%-9s bool_%s/3-arg %-4s %s"
+                      % ("relation", rel, lane, "; ".join(problems)))
+
+    # ---- malformed arity is refused, not guessed ------------------------------
+    for cons in ("bool_le(xs[1])", "bool_le(xs[1], xs[2], b, b)",
+                 "bool_le_reif(xs[1], xs[2])", "bool_eq(xs[1], xs[2], b, false)"):
+        for lane in ("sat", "cp", "mip"):
+            got, marker, result = blocks_of(model(cons, 3, lane), ("xs",))
+            problems = []
+            checks += 1
+            if got:
+                problems.append("printed %d model(s) for a malformed arity" % len(got))
+            if marker != "=====UNKNOWN=====":
+                problems.append("marker=%s" % marker)
+            if "cannot be encoded" not in result.stderr:
+                problems.append("stderr does not name the constraint: %r"
+                                % result.stderr.strip()[:40])
+            if problems:
+                bad += 1
+                print("%-9s %-34s %-4s %s" % ("arity", cons, lane, "; ".join(problems)))
+
+    # ---- past the old truncation point ---------------------------------------
+    for cons, k in (("bool_not(xs[1], b)", 13),
+                    ("bool_clause_reif([xs[1]], [xs[2]], b)", 13),
+                    ("bool_le(xs[1], xs[2])", 13)):
+        want = set()
+        for xs in itertools.product([False, True], repeat=k):
+            bset = []
+            if cons.startswith("bool_not"):
+                bset = [not xs[0]]
+            elif cons.startswith("bool_clause_reif"):
+                bset = [xs[0] or not xs[1]]
+            else:
+                # the 2-argument form asserts `x1 <= x2` and leaves b free
+                bset = [False, True] if xs[0] <= xs[1] else []
+            for b in bset:
+                for c in range(k + 1):
+                    want.add((xs, b, c))
+        got, marker, result = blocks_of(model(cons, k), ("xs", "b", "c"))
+        problems = []
+        checks += 1
+        if got != want:
+            problems.append("solution set differs: printed=%d want=%d"
+                            % (len(got), len(want)))
+        if marker != "==========":
+            problems.append("marker=%s" % marker)
+        if problems:
+            bad += 1
+            print("%-9s %-34s k=%-2d %s" % ("relations", cons, k, "; ".join(problems)))
+    return bad, checks
+
 
 def main():
     n_models = int(sys.argv[1]) if len(sys.argv) > 1 else 120
@@ -429,6 +530,9 @@ def main():
     opt_bad, opt_checks = optimization_legs()
     checks += opt_checks
     failures += opt_bad
+    rel_bad, rel_checks = boolean_relations()
+    checks += rel_checks
+    failures += rel_bad
     print("fzn_fold_lane_verify: OK=%d WRONG=%d (models=%d x3 lanes + %d sweep "
           "checks, seed=%d)"
           % (checks - failures, failures, n_models,
