@@ -2388,6 +2388,70 @@ change with it is the malformed-arity leg of §11.34's `boolean_relations()`, wh
 asserted the older `cannot be encoded` wording; it now accepts any message that
 names the constraint.
 
+### 11.36 A declaration can answer, or it can decline -- never neither (2026-11-25)
+
+`fz_read` returning nonzero makes the CLI exit 1 with
+`cannot read <file>: malformed model or a declaration the reader does not support
+(no verdict)`.  That line is honest about *what happened*, but an exit status with no
+verdict is exactly what a MiniZinc driver cannot distinguish from a crash -- the same
+gap §11.30 closed for truncated enumeration and the set-declaration pin closed for
+`var set of 1..4`.  Two declaration shapes were still in it.
+
+**An empty domain is a verdict: unsatisfiable.**  `var 5..1: x` (and the array, the
+parameter, and the float form) aborted the read.  But nothing about it is malformed:
+a declaration with no admissible value makes the model unsatisfiable whatever the
+constraints say, which is a *stronger* answer than `UNKNOWN`, not a weaker one.  The
+reader now records the empty domain and `fz_solve` answers:
+
+    flatzinc: a declaration has an empty domain: unsatisfiable
+    =====UNSATISFIABLE=====
+
+with no model block, exit status 0, and a zero exhaustion stamp (`nodes=0`,
+`node_limit=0`) so the certificate lane's `check_exhaustion` sees "no search was
+needed" rather than a truncated one -- an exhausted search that visited nothing is
+exactly what an unsatisfiable-by-declaration model is.
+
+**An optional variable is not representable: unknown.**  `var opt 0..3: x`, an array
+of them, and `opt int: p = 3;` were worse than misplaced: the first two killed the
+read, and the third was *silently dropped* -- the declaration fell through the
+keyword dispatch, so the model was answered as though the parameter were not there.
+MiniZinc represents an optional value as a value plus an "absent" flag; no lane here
+can, so the reader records `has_opt_decl` and `fz_solve` declines with
+``an optional variable (`var opt`) is outside this bridge's representation``.
+
+The split between those two is the point: an empty domain is *representable* (no
+value satisfies it, so the answer follows from the declarations), an optional
+variable is not (its absent state has no integer encoding).  Answering the first
+`UNKNOWN` would be timid; answering the second `UNSATISFIABLE` would be wrong.
+
+**Junk after a declaration is not skipped either.**  `var 1..2..3: z` kept the
+domain `1..2`, dropped the `..3` and answered a model whose domain the file never
+declared: the reader looked for a `;` after a declaration and, when it found
+something else, simply continued, so the leftovers were consumed by the generic
+"unknown item" skip (which exists for constructs like `predicate` declarations that
+this bridge ignores on purpose).  A declaration now has to end with `;`; anything else
+rejects the file, and `fz_leak_test`'s accept/reject table covers both the junk suffix
+and a missing `;` at end of file.
+
+One neighbouring behaviour was left alone deliberately, and is recorded here so it is
+not mistaken for the same bug: a file that has declarations but no solve item is read
+as `solve satisfy` (`fz_read`, "no solve item is read as `solve satisfy`"), so
+`var 0..3: x :: output_var;` enumerates four models.  A file with *nothing* in it
+still declines (§11.16).  That is a documented choice about an input no compiler
+produces, not a dropped item.
+
+Gates: `test_empty_domain_is_unsatisfiable` and the junk-suffix legs of
+`test_unreadable_model_is_not_silent` in `tools/fzn_semantics_test.py` -- seven
+declaration shapes (scalar, array, parameter, float, negative, beside a satisfiable
+variable, under an objective) x single and `-a`, each requiring exit 0, an
+`UNSATISFIABLE` verdict, no model block and the reason on stderr, plus a one-value
+domain control that must still be solved; and three `opt` pins in
+`tools/fzn_unknown_pins.py` (scalar, array, parameter), requiring `UNKNOWN`, no model
+and a reason.  Both are discriminating: on `4099638` the empty-domain test reports
+`scalar: exited 1 instead of answering`, and the three `opt` pins report
+`exit 1 with no verdict` (the two `var opt` forms) and `printed 4 solution block(s)
+for an unsupported feature` (the parameter form).
+
 ## 12. Pure SAT: the CDCL core (see docs/SAT_GAP.md)
 
 `fznsolve` now has a SAT lane: `src/sat.c` is a MiniSat/Glucose-class CDCL core

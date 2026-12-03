@@ -57,7 +57,7 @@ int main(void)
         { "var 1..5: x :: output_var;\n"
           "var 1..5: y :: output_var;\n"
           "constraint int_le(x, y);\n"
-          "var 7..3: z;\n"                    /* hi < lo: structural reject */
+          "var 1..2..3: z;\n"                /* junk after the domain: reject */
           "solve satisfy;\n", 1 },
         /* truncated range expression */
         { "var 1..5: x :: output_var;\n"
@@ -78,7 +78,7 @@ int main(void)
         { "array [1..2] of var 1..3: xs = [x1, x2, x3];\n"
           "var 1..3: x1;\nvar 1..3: x2;\nvar 1..3: x3;\n"
           "constraint int_le(x1, x2);\n"
-          "var 9..4: oops;\n"
+          "var 9..: oops;\n"
           "solve satisfy;\n", 1 },
         /* well-formed set declarations: both buffers a set decl owns (the
            universe mask and, for a parameter, the membership block) used to be
@@ -89,6 +89,10 @@ int main(void)
         { "set of 1..4: P = {1, 3};\n"
           "var 1..4: x :: output_var;\n"
           "constraint set_in(x, P);\n"
+          "solve satisfy;\n", 0 },
+        /* an empty domain is not a reject any more (it answers UNSATISFIABLE,
+           tools/fzn_semantics_test.py): it must parse and free cleanly */
+        { "var 7..3: z :: output_var;\n"
           "solve satisfy;\n", 0 },
         /* well-formed control: must parse AND be freed cleanly */
         { "var 1..3: x :: output_var;\n"

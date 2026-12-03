@@ -742,6 +742,41 @@ def test_set_array_elements() -> None:
             f"an out-of-range set subscript was not declined by name: {out} {err!r}")
 
 
+def test_empty_domain_is_unsatisfiable() -> None:
+    """An empty declaration domain is a verdict, not a parse error.
+
+    `var 5..1: x` used to abort the read, so fznsolve exited 1 with no verdict
+    line at all -- indistinguishable, to a MiniZinc driver, from a crash, and
+    wrong in the other direction too: the model *does* have an answer, namely
+    that no assignment exists.  Every shape of the declaration (scalar, array,
+    parameter, float, and under an objective) must answer UNSATISFIABLE with no
+    model block and say why.
+    """
+    cases = {
+        "scalar": "var 5..1: x :: output_var;\nsolve satisfy;\n",
+        "scalar beside a satisfiable one":
+            "var 5..1: x :: output_var;\nvar 0..2: y :: output_var;\nsolve satisfy;\n",
+        "array": "array [1..3] of var 5..1: x :: output_array([1..3]);\nsolve satisfy;\n",
+        "parameter": "array [1..2] of 5..1: p = [1, 2];\nvar 0..2: y :: output_var;\n"
+                     "constraint int_eq(y, p[1]);\nsolve satisfy;\n",
+        "float": "var 1.0..0.0: f :: output_var;\nsolve satisfy;\n",
+        "negative range": "var 0..-1: x :: output_var;\nsolve satisfy;\n",
+        "under an objective": "var 5..1: x :: output_var;\nsolve maximize x;\n",
+    }
+    for label, source in cases.items():
+        for options in ((), ("-a",)):
+            rc, out, err = run_model_full(source, *options)
+            require(rc == 0, f"{label}: exited {rc} instead of answering\n{err}")
+            require("=====UNSATISFIABLE=====" in out,
+                    f"{label} {options}: no UNSATISFIABLE verdict:\n{out}")
+            require("----------" not in out, f"{label}: printed a model:\n{out}")
+            require("empty domain" in err, f"{label}: not explained on stderr: {err!r}")
+    # the control: a domain with one value left is satisfiable, and is not
+    # swallowed by the new early answer.
+    out = run_model("var 2..2: x :: output_var;\nsolve satisfy;\n")
+    require("----------" in out, f"a one-value domain must still be solved:\n{out}")
+
+
 def _int_blocks(out: str):
     """frozenset of {name: int} for every printed integer block."""
     got = set()
@@ -2169,6 +2204,18 @@ def test_unreadable_model_is_not_silent() -> None:
     require("unexpected character '@'" in result.stderr,
             f"the reader did not name the offending character:\n{result.stderr!r}")
 
+    # Junk between a declaration's domain and its `;` used to be skipped item by
+    # item: `var 1..2..3: z` kept the domain 1..2, dropped `..3`, and answered a
+    # model whose domain the file never declared.
+    for label, source in (
+        ("junk after the domain", "var 1..2..3: z :: output_var;\nsolve satisfy;\n"),
+        ("missing semicolon at EOF", "var 1..3: z :: output_var\n"),
+    ):
+        rc, out, err = run_model_full(source)
+        require(rc != 0, f"{label}: reported success")
+        require(out.strip() == "", f"{label}: printed a verdict:\n{out}")
+        require("cannot read" in err, f"{label}: no diagnostic:\n{err!r}")
+
     # A file with nothing in it (or only comments) is not a model: answering it
     # with a satisfied `----------` claims a solution to nothing at all.
     for source in ("", "% only a comment\n", "   \n\n"):
@@ -2715,6 +2762,7 @@ def main() -> int:
         test_cp_allsolutions_reif_clause()
         test_scalar_products()
         test_unreadable_model_is_not_silent()
+        test_empty_domain_is_unsatisfiable()
         test_bare_relation_constraint_items()
         test_zero_duration_cumulative()
         test_six_arg_regular()

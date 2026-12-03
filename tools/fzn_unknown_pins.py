@@ -78,6 +78,18 @@ def _float_pair(cons):
 
 
 CASES = [
+    # ---- optional variables: not representable, and not a read error ------
+    # `var opt` used to abort the read (exit 1, no verdict line), which a MiniZinc
+    # driver cannot tell from a crash; the model now declines with a reason.  The
+    # absent value has no integer encoding in any lane here, so no verdict is
+    # defensible -- unlike an empty domain, which *is* a verdict (UNSATISFIABLE,
+    # pinned in tools/fzn_semantics_test.py).
+    ("opt_var", "var opt 0..3: x :: output_var;\nsolve satisfy;\n", "UNKNOWN"),
+    ("opt_var_in_array",
+     "array [1..2] of var opt 0..3: x :: output_array([1..2]);\nsolve satisfy;\n",
+     "UNKNOWN"),
+    ("opt_parameter", "opt int: p = 3;\nvar 0..3: x :: output_var;\nsolve satisfy;\n",
+     "UNKNOWN"),
     # ---- set variables: supported (see tools/fzn_set_verify.py) ----------
     ("set_var_card", _set_decl("set_card(S, 2)"), "SAT"),
     ("set_var_in", _set_decl("set_in(1, S)"), "SAT"),

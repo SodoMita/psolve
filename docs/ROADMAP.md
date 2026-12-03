@@ -385,6 +385,19 @@ of the table learned the hard way.  Builds of this file now have a generated
 artefact: rerun the generator when the vocabulary grows, and
 `tools/fzn_arity_verify.py` pins the behaviour.
 
+An audit of the reader's remaining "no verdict" exits found two more declaration
+shapes (§11.36).  An empty domain (`var 5..1: x`, also as an array, a parameter or a
+float) aborted the read and exited 1 with no verdict line, though it is a perfectly
+well-formed model with no solutions: it now answers `=====UNSATISFIABLE=====`.  An
+optional variable (`var opt`, `opt int: p = 3`) either aborted the read or was
+silently dropped -- the model answered as if the declaration were not there -- and
+now declines with a reason, because a value-plus-absent-flag is not representable
+here.  A file with declarations but no solve item is still read as `solve satisfy`;
+that is a documented choice, not a dropped item.  The same audit found one more
+silent drop in the declaration reader itself: `var 1..2..3: z` kept the domain
+`1..2` and discarded the `..3`, because leftovers before the `;` fell into the
+generic "unknown item" skip.  A declaration now has to end with `;`.
+
 ### Honesty rules for the FlatZinc bridge (no fabricated verdicts)
 - `var int/float` without declared bounds is clamped to a synthetic ±1e9 box.
   An `UNSATISFIABLE` verdict is only certified *inside* that box: when a

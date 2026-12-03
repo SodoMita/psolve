@@ -1125,7 +1125,9 @@ int fz_read(const char*path,FZModel*m)
                 continue;
             }
             if(is_kw(kw,"par")||is_kw(kw,"var")||is_kw(kw,"array")||
-               is_kw(kw,"int")||is_kw(kw,"float")||is_kw(kw,"bool")){
+               is_kw(kw,"int")||is_kw(kw,"float")||is_kw(kw,"bool")||
+               is_kw(kw,"opt")){   /* `opt int: p = ...;` -- read, then declined */
+                if(is_kw(kw,"opt"))m->has_opt_decl=1;
                 /* Default to a parameter; `var` or `array ... of var` makes it
                    a decision variable.  FlatZinc commonly omits the `par`
                    keyword for scalar constants (`int: n = 4;`). */
@@ -1173,6 +1175,15 @@ int fz_read(const char*path,FZModel*m)
                 }
                 /* optional 'var' before the type (array ... of var int) */
                 if(ti<nt&&is_kw(toks[ti].text,"var")){ is_var=1; d->is_var=1; ti++; }
+                /* `var opt 0..3: x` (an optional variable): its "absent" value has
+                   no integer encoding here, so the model cannot be answered.  It
+                   used to abort the read -- exit 1 with no verdict line, which a
+                   MiniZinc driver cannot tell from a crash -- because an
+                   identifier in type position was rejected.  Record it, read on,
+                   and let fz_solve decline with a reason. */
+                if(ti<nt&&toks[ti].kind==TK_IDENT&&strcmp(toks[ti].text,"opt")==0){
+                    m->has_opt_decl=1; ti++;
+                }
                 if(ti<nt&&is_kw(toks[ti].text,"set")){
                     int r=fz_parse_set_decl(m,toks,nt,src,ti+1,d,is_var);
                     if(r<0){
@@ -1243,7 +1254,12 @@ int fz_read(const char*path,FZModel*m)
                     ti++;
                     if(ti>=nt||tok_number(&toks[ti],&hi)!=0){free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;}
                     hi_kind=toks[ti].kind;ti++;
-                    if(hi<lo){free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;}
+                    /* An empty domain (`var 5..1: x`) is a well-formed model with no
+                       assignment, i.e. unsatisfiable -- not a malformed file.  It used
+                       to abort the read, so the CLI exited 1 with no verdict line at
+                       all, which a MiniZinc driver cannot tell from a crash.  Record
+                       it and let fz_solve answer UNSATISFIABLE. */
+                    if(hi<lo)m->empty_domain=1;
                     if(d->kind==FZ_K_NONE)d->kind=(lo_kind==TK_FLOAT||hi_kind==TK_FLOAT)?FZ_K_FLOAT:FZ_K_INT;
                     d->has_lo=1;d->has_hi=1;d->lo=(double*)psolve_malloc(sizeof(double));d->hi=(double*)psolve_malloc(sizeof(double));
                     d->lo[0]=lo;d->hi[0]=hi;
@@ -1381,6 +1397,13 @@ int fz_read(const char*path,FZModel*m)
                     ti=(j<nt?j:j); /* advance to '::' or ';' boundary */
                 }
                 if(ti<nt&&toks[ti].kind==TK_SYM&&strcmp(toks[ti].text,";")==0)ti++;
+                else{
+                    /* Every declaration item ends with `;`.  Anything else here is
+                       junk that used to be skipped token by token: `var 1..2..3: z;`
+                       kept the domain 1..2, dropped the `..3` and answered a model
+                       whose domain the file never declared. */
+                    free_toks(toks,nt);psolve_free(src);fz_model_free(m);return -1;
+                }
                 continue;
             }
             /* unknown: skip to ';' */
@@ -7884,6 +7907,20 @@ void fz_solve(const FZModel*m,FZSolution*sol)
        mentions values this bridge cannot represent, so no verdict beyond
        UNKNOWN is defensible -- in particular no heuristic may fill in for it. */
     if(m->has_set_decl){fz_decline(sol,"a set-typed declaration is outside this bridge's representation");return;}
+    /* An optional variable (`var opt`): see FZModel.has_opt_decl.  MiniZinc models
+       it as a value plus an "absent" flag, which no lane here can represent, so the
+       model declines instead of being solved as the non-optional one. */
+    if(m->has_opt_decl){fz_decline(sol,"an optional variable (`var opt`) is outside this bridge's representation");return;}
+    /* An empty declaration domain (see FZModel.empty_domain): no assignment exists,
+       so the model is unsatisfiable whatever the constraints say.  This is a verdict,
+       not a decline -- the answer is implied by the declarations alone. */
+    if(m->empty_domain){
+        FZ_SAY("flatzinc: a declaration has an empty domain: unsatisfiable\n");
+        sol->status=1;
+        sol->nodes=0;          /* no search was needed: the exhaustion stamp is zero */
+        sol->node_limit=0;
+        return;
+    }
     /* A constraint item with no relation to rewrite (see FZModel.bad_constr):
        answering would be answering a model that is missing a constraint. */
     if(m->empty_file){

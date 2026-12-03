@@ -139,6 +139,16 @@ typedef struct {
        branch and be dropped silently, so the model answered was the model minus
        that item.  fz_solve declines with the item quoted instead. */
     char *bad_constr;
+    /* An optional variable was declared (`var opt 0..3: x`, `array [1..n] of var
+       opt int`).  MiniZinc represents one as a value plus an "absent" flag; no lane
+       here can, so fz_solve declines with a reason instead of solving the model as
+       the non-optional one or aborting the read. */
+    int  has_opt_decl;
+    /* A declaration with an empty domain (`var 5..1: x`, `array [1..2] of 5..1:
+       p`).  No assignment can satisfy the declaration, so the model is
+       unsatisfiable: fz_solve answers UNSATISFIABLE (status 1) instead of the
+       reader aborting with no verdict line. */
+    int  empty_domain;
     /* A constraint whose argument count does not match its FlatZinc declaration
        (`int_abs(x, y, z)`): every handler reads a minimum number of arguments,
        so it would answer the constraint minus the extra one.  The message names
