@@ -290,8 +290,10 @@ feature completeness against a huge standard corpus.
 - [x] CLI: `-a` / `--all-solutions` for distinct visible finite-domain solutions
       and improving optimization incumbents; continuous satisfaction outputs
       return `UNKNOWN` because their solution set cannot be enumerated.
-- [ ] CLI/search: implement a meaningful `-f` (free search) policy; the flag is
-      currently accepted for MiniZinc driver compatibility but is a no-op.
+- [x] CLI/search: `-f` / `--free-search` now has a meaningful policy: it
+      releases the parsed solve-item annotation before solving, so the CP lane
+      uses its deterministic default heuristic rather than silently accepting a
+      no-op.  Remaining annotation strategies stay a separate Phase 11.3 item.
 - [x] **MiniZinc differential** (`tools/mzn_diff.py`): compiles real `.mzn`
       models with the MiniZinc compiler and compares fznsolve vs Gecode
       (objectives + feasibility). 33 differential instances in `tools/mzn_diff.py`.

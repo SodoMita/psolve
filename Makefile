@@ -68,6 +68,7 @@ mipsolve: src/err.o src/mip.o src/lu.o src/splu.o src/solver.o src/kernels.o src
 
 # Real-time 2D-physics kernel: projected Gauss-Seidel boxed-QP
 pgsbench: src/pgs.o tools/pgbench.o
+	$(CC) $(CFLAGS) $(CFLAGS_EXTRA) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
 cert_inject: src/err.o src/kernels.o src/lu.o src/splu.o src/solver.o src/parser.o src/cert.o src/mip.o src/qp.o src/fx.o tools/cert_inject.o
 	$(CC) $(CFLAGS) $(CFLAGS_EXTRA) -o $@ $^ $(LDFLAGS) $(LDLIBS)

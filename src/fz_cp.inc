@@ -4447,10 +4447,13 @@ static int cp_shop_push_bound(CP*cp,CPShop*S);
    defaults of the MiniZinc annotation vocabulary this understands. */
 /* Node budget from the CLI's -n (0 = use the engine's own cap).  It used to be
    ignored here entirely: `-n 10` on a hard model ran to the built-in cap. */
-static long cp_node_budget=0;
-static int cp_hint_valid=0,cp_hint_var=0,cp_hint_val=0,cp_hint_nprio=0;
-static int cp_hint_used=0;   /* the hinted branch was actually taken */
-static const int *cp_hint_prio=NULL;
+/* These are scratch controls for one CP solve.  They must be thread-local:
+   fz_solve is a re-entrant public entry point and a concurrent model must not
+   inherit another thread's node budget or search annotation. */
+static _Thread_local long cp_node_budget=0;
+static _Thread_local int cp_hint_valid=0,cp_hint_var=0,cp_hint_val=0,cp_hint_nprio=0;
+static _Thread_local int cp_hint_used=0;   /* the hinted branch was actually taken */
+static _Thread_local const int *cp_hint_prio=NULL;
 
 /* Variable order for scheduling models: take the unfixed searchable
    variable with the smallest *index*, i.e. declaration order (the placement

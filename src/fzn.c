@@ -21,10 +21,14 @@ typedef enum { TK_EOF, TK_IDENT, TK_INT, TK_FLOAT, TK_STRING, TK_SYM } TK;
 typedef struct { TK kind; char*text; long ival; double fval; size_t start,end; } Token;
 
 /* Every diagnostic the bridge emits goes through one counter, so the CLI can
-   tell whether an UNKNOWN already has a reason. */
-static int fz_diag_count=0;
+   tell whether an UNKNOWN already has a reason.  These are per-solve
+   diagnostics rather than model state.  Keep them thread-local: independent
+   FZModel objects may be solved concurrently, and a file-scope counter would
+   let one thread make another thread's UNKNOWN look explained (or make its
+   enumeration appear complete). */
+static _Thread_local int fz_diag_count=0;
 /* set when an enumerated solution failed the declared-domain check */
-static int fz_bad_solution=0;
+static _Thread_local int fz_bad_solution=0;
 int fz_saw_bad_solution(void){return fz_bad_solution;}
 #define FZ_SAY(...) (fz_diag_count++, fprintf(stderr,__VA_ARGS__))
 int fz_diagnosed(void){ return fz_diag_count>0; }
@@ -1717,6 +1721,15 @@ static void fz_parse_search(FZModel*m){
     (void)headlen;
 }
 
+void fz_disable_search(FZModel *m)
+{
+    if(!m) return;
+    psolve_free(m->search_ann);
+    m->search_ann=NULL;
+    psolve_free(m->search.prio);
+    memset(&m->search,0,sizeof(m->search));
+}
+
 /* ------------------------------------------------------------------ */
 /* LP bridge                                                           */
 /* ------------------------------------------------------------------ */
@@ -2202,9 +2215,9 @@ static int csp_propagate(CspDom *doms, int nvars, CspAllDiff *ads, int nads, Csp
    csp_try_alldiff / csp_try_nonlinear, cleared when the search returns, and
    reported through FZSolution.search_honored: they reorder the search only, so
    the solution set is untouched and only the first solution found changes. */
-static int csp_hint_valid=0,csp_hint_var=0,csp_hint_val=0,csp_hint_nprio=0;
-static int csp_hint_used=0;   /* the hinted branch was actually taken */
-static const int *csp_hint_prio=NULL;
+static _Thread_local int csp_hint_valid=0,csp_hint_var=0,csp_hint_val=0,csp_hint_nprio=0;
+static _Thread_local int csp_hint_used=0;   /* the hinted branch was actually taken */
+static _Thread_local const int *csp_hint_prio=NULL;
 
 static void csp_set_hints(const FZModel*m){
     csp_hint_valid=m->search.valid;csp_hint_var=m->search.var_choice;

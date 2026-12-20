@@ -58,7 +58,7 @@ with an explicit baseline `ARCH`.
 ./lpsolve [-t ms|--time-limit ms] [--nopresolve] [--prestat] [--noscale] [--scalestat] <problem.lp> [--print]  # LP (revised simplex, double)
 ./qpsolve [-t ms|--time-limit ms] <qp.qp> [--print]  # convex QP (active-set)
 ./mipsolve [-t ms|--time-limit ms] <problem.lp> <nint> <j...> [--print]   # MIP (branch-and-bound)
-./fznsolve [-a|--all-solutions] [-s] [-v] <problem.fzn>  # FlatZinc reader + solver (Phase 3)
+./fznsolve [-a|--all-solutions] [-f|--free-search] [-s] [-v] <problem.fzn>  # FlatZinc reader + solver (Phase 3)
 ./fxsolve <problem.lp> [--print]      # LP (exact rational / fixed-point simplex)
 ./tools/mzfnsh run <model.mzn> [-s]   # MiniZinc driver & solver shell
 ./tools/mzfnsh bench                  # Run 73-model MiniZinc benchmark suite
@@ -511,7 +511,9 @@ are integral):
   status markers), objective always, and `-s` stats
   (`nodes`, `objectiveBound`); `-n` node limit and `-t`/SIGINT time limits are
   enforced via a cooperative abort polled in the LP simplex and B&B loops.
-  Usage: `fznsolve [-n N] [-t ms] [-s] [-v] <x.fzn>`.
+  `-f`/`--free-search` explicitly ignores solve-item search annotations and
+  uses the bridge's deterministic default heuristic.  Usage:
+  `fznsolve [-a] [-f] [-n N] [-t ms] [-s] [-v] <x.fzn>`.
 - **MiniZinc differential**: `tools/mzn_diff.py` compiles real `.mzn` models
   with the MiniZinc compiler and checks fznsolve against Gecode (objectives
   match, e.g. knapsack=10, prod3=57).  See `examples/mzn/`.

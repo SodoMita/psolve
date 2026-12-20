@@ -191,6 +191,14 @@ typedef struct {
  * The model owns all memory (free with fz_model_free). */
 int  fz_read(const char *path, FZModel *m);
 
+/* Disable the solve-item search annotation after reading a model.  This is
+ * the FlatZinc driver's `-f`/free-search policy: the bridge's deterministic
+ * default heuristic is used instead of silently pretending to honor a
+ * MiniZinc decision strategy.  The owned annotation text and parsed variable
+ * list are released, so callers can still use the same model normally and
+ * fz_model_free() remains safe. */
+void fz_disable_search(FZModel *m);
+
 /* Solve the model with the LP solver; fills an FZSolution. */
 typedef struct {
     int  status;         /* 0 solved, 1 unsat, 2 unknown (unhandled/unbounded),
