@@ -372,7 +372,6 @@ python3 tools/presolve_verify.py 400 20260819 || { echo "presolve_verify: FAIL";
 # structurally discriminating).
 make presolve_selftest >/dev/null 2>&1
 ./presolve_selftest >/dev/null || { echo "presolve_selftest: FAIL"; exit 1; }
-python3 tools/mip_verify.py 0 | tail -1
 # Adversarial differential test for the sound FBBT bound tightening: mixes
 # tiny coefficients (1e-13) with large variable magnitudes and all three
 # relation types, checking status + objective + returned point vs brute force,
