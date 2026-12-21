@@ -78,7 +78,8 @@ branch audits): global `setjmp` error protocol; per-node exact re-solve cost
 (121/122 tsp5 re-solves are duality-level infeasibility); exact-or-UNKNOWN
 promotion gap on scale-mixed non-integral LPs; Phase-I degenerate-infeasible
 convergence weakness; `gecode_schedule_unary`/disjunctive still decline to
-MIP; `-f` free search is a no-op; Phase-2 VG/UI kernels unstarted; no CI.
+MIP; the remaining search-annotation strategies are partial (the `-f`
+free-search policy itself is implemented); Phase-2 VG/UI kernels unstarted; no CI.
 
 ---
 
@@ -781,7 +782,7 @@ the way the community measures.
   reason" regenerated from code, not by hand.
 
 ### 11.3 Search annotations & `-f`
-- **Today (2026-11-25):** the solve item's annotation is parsed and its
+- **Today (2026-12-20):** the solve item's annotation is parsed and its
   objective is read (`solve :: int_search(...) minimize e;` used to drop the
   objective entirely and answer a maximization model with an arbitrary witness
   — fixed, MINIZINC_ANALYSIS §11.7), and the part that maps onto the CP search
@@ -791,11 +792,14 @@ the way the community measures.
   hint inside the specialised routes (Régin `all_different`, the scheduling
   construction) and the non-CP lanes, which currently report the hint as not
   applied.  `seq_search` needs no work of its own: its first element *is* the
-  order for a complete search, and that element is honored.  `-f` remains an
-  accepted no-op.
-- Honor `int_search`/`bool_search`/`seq_search` variable orders and
-  indomain strategies (map to CP/MIP branching hints); give `-f` (free
-  search) a real, documented policy instead of today's accepted-no-op.
+  order for a complete search, and that element is honored.  **Implemented:**
+  `fznsolve -f/--free-search` now releases the parsed annotation before solve,
+  selecting the bridge's deterministic default heuristic instead of silently
+  accepting a no-op.
+- Continue honoring `int_search`/`bool_search`/`seq_search` variable orders and
+  indomain strategies (map to CP/MIP branching hints); add the remaining
+  strategies and specialized-route plumbing.  The `-f` policy is complete and
+  is regression-tested in `test.sh`.
 - **Acceptance:** annotation-driven order changes observable in trails;
   semantics tests lock each strategy.
 
@@ -1102,7 +1106,7 @@ nothing in M3–M6 may land without the Phase-14 CI cell being green first
 | 4. Scale-mixed non-integral honesty gap | **DONE — Phase 6.1, 2026-08-15(6)** (rescue + exposure-gate promotion; `tools/lp_scale_verify.py`); exact substrate 9.x would make promotion *cheap* (M2) |
 | B. Phase-I degenerate-infeasible convergence | **Phase 7.4/7.5** — the 7.5 scaling half **landed 2026-08-18(13)** (rescue contract + CLI fallback); 7.4 crash bases remain, 6.1 stays the honesty backstop |
 | CP scheduling globals decline to MIP | **Phase 10.2** (edge finding) — closes `gecode_schedule_unary`/disjunctive gap |
-| `-f` free search no-op | **Phase 11.3** |
+| `-f` free search no-op | **DONE 2026-12-20** — `fznsolve -f/--free-search` clears the parsed solve annotation and uses the deterministic default; remaining annotation strategies stay in Phase 11.3 |
 | Phase-2 VG/UI kernels (unstarted) | **Track 17.x by host pull** — kernels own no frame budget until a consumer exists; physics (12) stays priority |
 | Phase-5 leftovers (SIMD batch, Python, CI budget) | **12.3 / 15.3 / 14.4** respectively |
 

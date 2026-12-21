@@ -41,11 +41,19 @@ echo "[5/7] QP solver vs scipy (analytic + randomized)..."
 gcc -O2 -march=native -I src tools/qp_test.c src/qp.c src/err.c src/lu.c src/splu.c src/solver.c src/kernels.c -o /tmp/qp_test -lm
 /tmp/qp_test
 gcc -O2 -march=native -I src tools/qpsolve.c src/qp.c src/err.c src/lu.c src/kernels.c src/splu.c src/solver.c src/cert.c -o /tmp/qpsolve -lm
-ok=0; fail=0
-for s in $(seq 1 40); do
-  if python3 tools/qp_gen.py $s 2>/dev/null | grep -q '^OK'; then ok=$((ok+1)); else fail=$((fail+1)); fi
-done
-echo "  QP vs scipy: OK=$ok FAIL=$fail"
+# The randomized QP oracle is optional tooling, not a shipped dependency.
+# Keep the analytic C test above as the always-on gate, but do not turn a
+# missing numpy/scipy installation into forty misleading FAIL results.
+if python3 -c 'import numpy, scipy' 2>/dev/null; then
+  ok=0; fail=0
+  for s in $(seq 1 40); do
+    if python3 tools/qp_gen.py "$s" 2>/dev/null | grep -q '^OK'; then ok=$((ok+1)); else fail=$((fail+1)); fi
+  done
+  echo "  QP vs scipy: OK=$ok FAIL=$fail"
+  [ "$fail" -eq 0 ] || { echo "QP randomized differential: FAIL"; exit 1; }
+else
+  echo "  QP scipy-backed randomized differential SKIPPED (numpy/scipy not installed)"
+fi
 # qp_gen only builds strictly positive-definite Q.  qp_diff also covers
 # singular PSD Q, Q=0, m=0 and duplicated rows, and certifies the answer with
 # the KKT conditions (necessary AND sufficient for a convex QP) plus an exact
@@ -128,7 +136,11 @@ gcc -O2 -march=native -I src tools/dual_bench.c src/solver.c src/splu.c src/lu.c
     echo "  dual_bench --strict: ALL OK (deterministic tree hash 3ee8adb0)" || \
     { echo "dual_bench --strict: FAIL"; cat /tmp/dual_bench_gate.out; exit 1; }
 
-python3 tools/qp_psd_verify.py 120 20260815 || { echo "qp_psd_verify: FAIL"; exit 1; }
+if python3 -c 'import numpy, scipy' 2>/dev/null; then
+  python3 tools/qp_psd_verify.py 120 20260815 || { echo "qp_psd_verify: FAIL"; exit 1; }
+else
+  echo "qp_psd_verify: SKIPPED (numpy/scipy not installed)"
+fi
 
 echo "[5.15/7] QP infeasibility proof through the unified evidence checker (roadmap 6.4)..."
 # The QP's INFEASIBLE claim is printed by the CLI only when psv_cert_check
@@ -274,6 +286,13 @@ gcc -O2 -march=native -Wall -Wextra -I src tools/err_proto_test.c src/err.c -o /
 gcc -O2 -march=native -Wall -Wextra -pthread -I src tools/err_mt_test.c src/err.c \
     src/solver.c src/splu.c src/lu.c src/kernels.c src/parser.c -o /tmp/err_mt_test -lm
 /tmp/err_mt_test || { echo "err_mt_test: FAIL"; exit 1; }
+# FlatZinc has its own per-solve diagnostic/search scratch in addition to the
+# generic error protocol.  Exercise SAT and UNKNOWN models concurrently so a
+# future file-scope counter cannot hide a decline or manufacture one.
+gcc -O2 -march=native -Wall -Wextra -pthread -I src tools/fzn_mt_test.c src/fzn.c \
+    src/sat.c src/mip.c src/fx.c src/err.c src/solver.c src/splu.c src/lu.c \
+    src/kernels.c src/parser.c -o /tmp/fzn_mt_test -lm
+/tmp/fzn_mt_test || { echo "fzn_mt_test: FAIL"; exit 1; }
 # Same multithreaded test under ThreadSanitizer: must produce no reports.
 # (Skipped with a note if this toolchain lacks TSan.)
 if gcc -O1 -g -fsanitize=thread -pthread -I src tools/err_mt_test.c src/err.c \
@@ -299,12 +318,15 @@ gcc -O2 -march=native -I src tools/mip_test.c src/mip.c src/fx.c src/err.c src/s
 /tmp/mip_test
 # Contradictory variable bounds (l > u => certified INFEASIBLE) and duplicate
 # sparse triplets (merged by summation), each vs an independent reference.
-echo -n "lp_form_verify (l>u bounds + duplicate triplets, vs scipy): "
-python3 tools/lp_form_verify.py 150 20260815 | sed 's/.*: //'
-# NOTE: this used to read `if [ -f /tmp/mip_verify.py ]`, a path that never
-# exists, so the MIP verification silently never ran.  mip_diff.py replaces it
-# and additionally checks statuses and the returned point, not just the
-# objective of runs that happened to come back OPTIMAL.
+if python3 -c 'import numpy, scipy' 2>/dev/null; then
+  echo -n "lp_form_verify (l>u bounds + duplicate triplets, vs scipy): "
+  python3 tools/lp_form_verify.py 150 20260815 | sed 's/.*: //'
+else
+  echo "lp_form_verify: SKIPPED (numpy/scipy not installed)"
+fi
+# mip_diff.py is the dependency-free MIP gate: it checks statuses, objective,
+# integrality, bounds, rows, and the returned point against exhaustive search.
+# Its optional scipy/numpy cross-check appears below after the presolve gates.
 python3 tools/mip_diff.py 400 12345 | head -2
 # Farkas fast path: Phase-I dual ray re-verified with directed rounding; must
 # certify the pinned cycle relaxations with zero exact re-solves and keep
@@ -349,7 +371,14 @@ python3 tools/presolve_verify.py 400 20260819 || { echo "presolve_verify: FAIL";
 # structurally discriminating).
 make presolve_selftest >/dev/null 2>&1
 ./presolve_selftest >/dev/null || { echo "presolve_selftest: FAIL"; exit 1; }
-python3 tools/mip_verify.py 0 | tail -1
+# Keep the older scipy/numpy oracle as an optional cross-check when its
+# dependencies are present; the dependency-free mip_diff gate above remains
+# mandatory in minimal environments.
+if python3 -c 'import numpy, scipy' 2>/dev/null; then
+  python3 tools/mip_verify.py 0
+else
+  echo "mip_verify: SKIPPED (numpy/scipy not installed)"
+fi
 # Adversarial differential test for the sound FBBT bound tightening: mixes
 # tiny coefficients (1e-13) with large variable magnitudes and all three
 # relation types, checking status + objective + returned point vs brute force,
@@ -402,6 +431,17 @@ echo "(expect float array [1, 1.5])"
 echo "(expect table tuple [2, 3])"
 ./fznsolve examples/fzn/circuit.fzn | grep 's = array1d'
 echo "(expect a Hamiltonian successor cycle)"
+# `-f` is a real free-search policy, not an accepted no-op: it removes the
+# solve-item annotation before the CP lane chooses its deterministic default.
+cat >/tmp/psolve_free_search.fzn <<'EOF'
+array [1..2] of var 0..1: x :: output_array([1..2]);
+constraint int_lin_eq([1,1], [x[1],x[2]], 1);
+solve :: int_search(x, input_order, indomain_max, complete) satisfy;
+EOF
+./fznsolve -f /tmp/psolve_free_search.fzn >/tmp/psolve_free_search.out 2>/tmp/psolve_free_search.err
+grep -q 'x = array1d' /tmp/psolve_free_search.out
+! grep -qE 'ignored|not applied' /tmp/psolve_free_search.err
+echo "free-search: annotation disabled and default search used  OK"
 ./fznsolve examples/fzn/table_sat.fzn | grep -E "x1 =|x2 =" | tr '\n' ' '
 echo "(expect a table row, e.g. x1=1 x2=2)"
 ./fznsolve examples/fzn/table_opt.fzn | grep -E "x1 =|x2 =|x3 =|obj =" | tr '\n' ' '

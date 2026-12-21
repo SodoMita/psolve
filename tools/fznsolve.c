@@ -13,18 +13,20 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_sigint(int s){ (void)s; g_stop = 1; }
 static int stop_requested(void){ return (int)g_stop; }
 
-typedef struct { const char*path; long node_limit; int show_stats; int verbose; long time_ms; int all_solutions; } Options;
+typedef struct { const char*path; long node_limit; int show_stats; int verbose; long time_ms; int all_solutions; int free_search; } Options;
 static Options parse_args(int argc, char**argv){
-    Options o = { NULL, 200000, 0, 0, 0, 0 };
+    Options o = { NULL, 200000, 0, 0, 0, 0, 0 };
     for (int a = 1; a < argc; a++) {
         if (strcmp(argv[a], "-s") == 0) o.show_stats = 1;
         else if (strcmp(argv[a], "-v") == 0) o.verbose = 1;
         else if (strcmp(argv[a], "-a") == 0 || strcmp(argv[a], "--all-solutions") == 0) o.all_solutions = 1;
-        /* Accepted for MiniZinc driver compatibility, but they change nothing:
-           say so instead of swallowing them, because a user who asks for 8
-           threads and gets one has no way to tell from the output. */
+        /* MiniZinc's free-search flag means that solver-provided search
+           annotations must not steer the run.  Record it and clear the
+           parsed annotation after fz_read(), so the bridge's deterministic
+           default heuristic is used and no misleading "ignored" warning is
+           emitted. */
         else if (strcmp(argv[a], "-f") == 0 || strcmp(argv[a], "--free-search") == 0)
-            fprintf(stderr, "fznsolve: -f/--free-search: free search is the only strategy; flag ignored\n");
+            o.free_search = 1;
         else if (strcmp(argv[a], "-p") == 0 && a+1 < argc) {
             fprintf(stderr, "fznsolve: -p %s: solving is single-threaded; flag ignored\n", argv[a+1]);
             a++;
@@ -41,6 +43,7 @@ int main(int argc,char**argv)
     Options opt = parse_args(argc, argv);
     if (!opt.path) { fprintf(stderr,"usage: %s [options] <problem.fzn>\n",argv[0]);
         fprintf(stderr,"  -a/--all-solutions  enumerate all solutions / improving incumbents\n");
+        fprintf(stderr,"  -f/--free-search   ignore solve-item search annotations\n");
         fprintf(stderr,"  -n N   node limit   -t MS   time limit in milliseconds   -s stats   -v verbose\n"); return 1; }
 
     /* Resolve the path into a volatile-qualified copy before setjmp so the
@@ -83,6 +86,7 @@ int main(int argc,char**argv)
             fprintf(stderr, "fznsolve: cannot read %s: malformed model or a declaration the reader does not support (no verdict)\n", pathbuf);
             psolve_frame_pop(&ef); rc = 1; goto done;
         }
+        if (opt.free_search) fz_disable_search(&m);
         fz_solve(&m, &sol);
         /* roadmap 6.4: verdict-printing exits pass the unified evidence
            entry point.  Two FlatZinc lanes are checked here:
