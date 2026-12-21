@@ -326,8 +326,7 @@ else
 fi
 # mip_diff.py is the dependency-free MIP gate: it checks statuses, objective,
 # integrality, bounds, rows, and the returned point against exhaustive search.
-# Do not invoke the old scipy/numpy-only mip_verify.py here; a missing optional
-# oracle must be a visible SKIP, never a traceback hidden by `tail`.
+# Its optional scipy/numpy cross-check appears below after the presolve gates.
 python3 tools/mip_diff.py 400 12345 | head -2
 # Farkas fast path: Phase-I dual ray re-verified with directed rounding; must
 # certify the pinned cycle relaxations with zero exact re-solves and keep
@@ -372,6 +371,14 @@ python3 tools/presolve_verify.py 400 20260819 || { echo "presolve_verify: FAIL";
 # structurally discriminating).
 make presolve_selftest >/dev/null 2>&1
 ./presolve_selftest >/dev/null || { echo "presolve_selftest: FAIL"; exit 1; }
+# Keep the older scipy/numpy oracle as an optional cross-check when its
+# dependencies are present; the dependency-free mip_diff gate above remains
+# mandatory in minimal environments.
+if python3 -c 'import numpy, scipy' 2>/dev/null; then
+  python3 tools/mip_verify.py 0
+else
+  echo "mip_verify: SKIPPED (numpy/scipy not installed)"
+fi
 # Adversarial differential test for the sound FBBT bound tightening: mixes
 # tiny coefficients (1e-13) with large variable magnitudes and all three
 # relation types, checking status + objective + returned point vs brute force,
